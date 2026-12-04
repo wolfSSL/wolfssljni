@@ -40,23 +40,37 @@ import java.io.StringWriter;
 import java.io.PrintWriter;
 import java.nio.file.Files;
 import java.time.Instant;
+import java.math.BigInteger;
+import java.security.InvalidKeyException;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
 import java.security.NoSuchProviderException;
+import java.security.Principal;
 import java.security.Provider;
+import java.security.PublicKey;
 import java.security.Security;
+import java.security.SignatureException;
+import java.security.interfaces.ECPublicKey;
+import java.security.interfaces.RSAPublicKey;
+import java.security.spec.ECParameterSpec;
+import java.security.spec.ECPoint;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateEncodingException;
+import java.security.cert.CertificateExpiredException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.CertificateException;
+import java.security.cert.CertificateNotYetValidException;
 import java.security.cert.CertificateParsingException;
 import java.security.cert.PKIXParameters;
 import java.security.cert.TrustAnchor;
 import java.security.cert.X509Certificate;
 import java.security.InvalidAlgorithmParameterException;
+import java.util.Date;
 import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.net.Socket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -69,6 +83,7 @@ import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SNIServerName;
@@ -4664,6 +4679,1168 @@ public class WolfSSLTrustX509Test {
             fail("No X509TrustManager with accepted issuers found, " +
                  "system cacerts may not have been loaded");
             return;
+        }
+    }
+
+    /**
+     * Minimal X509Certificate wrapper that overrides getPublicKey() to test
+     * null public key and null ECParameterSpec fail-closed handling while
+     * preserving getEncoded() and all other certificate metadata.
+     */
+    private static class PublicKeyOverrideCert extends X509Certificate {
+
+        private static final long serialVersionUID = 1L;
+        private final X509Certificate delegate;
+        private final PublicKey overrideKey;
+
+        PublicKeyOverrideCert(X509Certificate delegate,
+            PublicKey overrideKey) {
+            this.delegate = delegate;
+            this.overrideKey = overrideKey;
+        }
+
+        @Override
+        public PublicKey getPublicKey() {
+            return overrideKey;
+        }
+
+        @Override
+        public byte[] getEncoded() throws CertificateEncodingException {
+            return delegate.getEncoded();
+        }
+
+        @Override
+        public void verify(PublicKey key) throws CertificateException,
+            NoSuchAlgorithmException, InvalidKeyException,
+            NoSuchProviderException, SignatureException {
+            delegate.verify(key);
+        }
+
+        @Override
+        public void verify(PublicKey key, String sigProvider)
+            throws CertificateException, NoSuchAlgorithmException,
+            InvalidKeyException, NoSuchProviderException, SignatureException {
+            delegate.verify(key, sigProvider);
+        }
+
+        @Override
+        public String toString() {
+            return delegate.toString();
+        }
+
+        @Override
+        public void checkValidity()
+            throws CertificateExpiredException,
+            CertificateNotYetValidException {
+            delegate.checkValidity();
+        }
+
+        @Override
+        public void checkValidity(Date date)
+            throws CertificateExpiredException,
+            CertificateNotYetValidException {
+            delegate.checkValidity(date);
+        }
+
+        @Override
+        public int getVersion() {
+            return delegate.getVersion();
+        }
+
+        @Override
+        public BigInteger getSerialNumber() {
+            return delegate.getSerialNumber();
+        }
+
+        @Override
+        public Principal getIssuerDN() {
+            return delegate.getIssuerDN();
+        }
+
+        @Override
+        public Principal getSubjectDN() {
+            return delegate.getSubjectDN();
+        }
+
+        @Override
+        public Date getNotBefore() {
+            return delegate.getNotBefore();
+        }
+
+        @Override
+        public Date getNotAfter() {
+            return delegate.getNotAfter();
+        }
+
+        @Override
+        public byte[] getTBSCertificate() throws CertificateEncodingException {
+            return delegate.getTBSCertificate();
+        }
+
+        @Override
+        public byte[] getSignature() {
+            return delegate.getSignature();
+        }
+
+        @Override
+        public String getSigAlgName() {
+            return delegate.getSigAlgName();
+        }
+
+        @Override
+        public String getSigAlgOID() {
+            return delegate.getSigAlgOID();
+        }
+
+        @Override
+        public byte[] getSigAlgParams() {
+            return delegate.getSigAlgParams();
+        }
+
+        @Override
+        public boolean[] getIssuerUniqueID() {
+            return delegate.getIssuerUniqueID();
+        }
+
+        @Override
+        public boolean[] getSubjectUniqueID() {
+            return delegate.getSubjectUniqueID();
+        }
+
+        @Override
+        public boolean[] getKeyUsage() {
+            return delegate.getKeyUsage();
+        }
+
+        @Override
+        public int getBasicConstraints() {
+            return delegate.getBasicConstraints();
+        }
+
+        @Override
+        public boolean hasUnsupportedCriticalExtension() {
+            return delegate.hasUnsupportedCriticalExtension();
+        }
+
+        @Override
+        public Set<String> getCriticalExtensionOIDs() {
+            return delegate.getCriticalExtensionOIDs();
+        }
+
+        @Override
+        public Set<String> getNonCriticalExtensionOIDs() {
+            return delegate.getNonCriticalExtensionOIDs();
+        }
+
+        @Override
+        public byte[] getExtensionValue(String oid) {
+            return delegate.getExtensionValue(oid);
+        }
+    }
+
+    /**
+     * Verify WolfSSLTrustX509 enforces RSA key size limits from
+     * jdk.tls.disabledAlgorithms across 2-arg, SSLEngine, and SSLSocket
+     * overloads, intermediate chains, skip-and-continue alternate paths, and
+     * KeyStore trust-anchor exemptions.
+     */
+    @Test
+    public void testDisabledAlgorithmsRsaKeySizeEnforcement()
+        throws Exception {
+
+        String origProp = null;
+        KeyStore.PrivateKeyEntry ca = null;
+        KeyStore.PrivateKeyEntry inter2048 = null;
+        KeyStore.PrivateKeyEntry inter3072 = null;
+        KeyStore.PrivateKeyEntry altCa3072 = null;
+        X509Certificate rsaLeaf = null;
+        X509Certificate leaf3072 = null;
+        X509Certificate directLeaf3072 = null;
+        X509Certificate deepLeaf3072 = null;
+        X509Certificate altLeaf3072 = null;
+        X509Certificate interCert = null;
+        X509Certificate inter3072Cert = null;
+        KeyStore rsaKs = null;
+        KeyStore pinnedInterKs = null;
+        KeyStore altKs = null;
+        WolfSSLTrustX509 rsaTm = null;
+        WolfSSLTrustX509 pinnedInterTm = null;
+        WolfSSLTrustX509 altTm = null;
+        List<X509Certificate> retChain = null;
+        SSLEngine testEngine = null;
+        SSLContext engineCtx = null;
+
+        /* RSA 2048-bit root CA + 2048/3072 leaves + 2048/3072 intermediates */
+        ca = tf.generateCert("KeySize Test CA", true, null, null, 2048);
+        rsaLeaf = (X509Certificate)tf.generateCert(
+            "rsa.example.com", false, ca, null, 2048).getCertificate();
+        directLeaf3072 = (X509Certificate)tf.generateCert(
+            "direct3072.example.com", false, ca, null, 3072).getCertificate();
+        inter2048 = tf.generateCert("KeySize Inter 2048", true, ca,
+            "keyCertSign,cRLSign", 2048);
+        leaf3072 = (X509Certificate)tf.generateCert(
+            "leaf3072.example.com", false, inter2048, null, 3072)
+            .getCertificate();
+        interCert = (X509Certificate)inter2048.getCertificate();
+        inter3072 = tf.generateCert("KeySize Inter 3072", true, inter2048,
+            "keyCertSign,cRLSign", 3072);
+        inter3072Cert = (X509Certificate)inter3072.getCertificate();
+        deepLeaf3072 = (X509Certificate)tf.generateCert(
+            "deepleaf3072.example.com", false, inter3072, null, 3072)
+            .getCertificate();
+
+        /* Alternate 3072-bit trust anchor sharing inter2048's subject DN so
+         * { altLeaf3072, interCert } links through interCert in chain sorting,
+         * skips interCert for key size, and still verifies via altCa3072 */
+        altCa3072 = tf.generateCert("KeySize Inter 2048", true, null, null,
+            3072);
+        altLeaf3072 = (X509Certificate)tf.generateCert(
+            "altleaf3072.example.com", false, altCa3072, null, 3072)
+            .getCertificate();
+
+        rsaKs = KeyStore.getInstance(tf.keyStoreType);
+        rsaKs.load(null, null);
+        rsaKs.setCertificateEntry("ca", ca.getCertificate());
+        rsaTm = (WolfSSLTrustX509)tf.createTrustManager(
+            "SunX509", rsaKs, provider)[0];
+
+        /* KeyStore that also pins 2048-bit intermediate as a trust anchor */
+        pinnedInterKs = KeyStore.getInstance(tf.keyStoreType);
+        pinnedInterKs.load(null, null);
+        pinnedInterKs.setCertificateEntry("ca", ca.getCertificate());
+        pinnedInterKs.setCertificateEntry("inter", interCert);
+        pinnedInterTm = (WolfSSLTrustX509)tf.createTrustManager(
+            "SunX509", pinnedInterKs, provider)[0];
+
+        altKs = KeyStore.getInstance(tf.keyStoreType);
+        altKs.load(null, null);
+        altKs.setCertificateEntry("ca", ca.getCertificate());
+        altKs.setCertificateEntry("altca", altCa3072.getCertificate());
+        altTm = (WolfSSLTrustX509)tf.createTrustManager(
+            "SunX509", altKs, provider)[0];
+
+        engineCtx = SSLContext.getInstance("TLS", provider);
+        engineCtx.init(null, new TrustManager[] { rsaTm }, null);
+        testEngine = engineCtx.createSSLEngine();
+
+        synchronized (WolfSSLTestFactory.jdkTlsDisabledAlgorithmsLock) {
+            origProp = Security.getProperty("jdk.tls.disabledAlgorithms");
+            try (Socket testSock = engineCtx.getSocketFactory()
+                    .createSocket()) {
+                /* 2048-bit RSA leaf passes with < 2048, fails with < 3072
+                 * across 2-arg, SSLEngine, and SSLSocket overloads */
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 2048");
+                rsaTm.checkServerTrusted(
+                    new X509Certificate[] { rsaLeaf }, "RSA");
+                rsaTm.checkServerTrusted(
+                    new X509Certificate[] { rsaLeaf }, "RSA", testEngine);
+                rsaTm.checkClientTrusted(
+                    new X509Certificate[] { rsaLeaf }, "RSA", testEngine);
+                rsaTm.checkServerTrusted(
+                    new X509Certificate[] { rsaLeaf }, "RSA", testSock);
+                rsaTm.checkClientTrusted(
+                    new X509Certificate[] { rsaLeaf }, "RSA", testSock);
+
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 3072");
+                try {
+                    rsaTm.checkServerTrusted(
+                        new X509Certificate[] { rsaLeaf }, "RSA");
+                    fail("Expected CertificateException for 2048-bit RSA " +
+                        "cert with RSA keySize < 3072");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("RSA key size"));
+                }
+                try {
+                    rsaTm.checkServerTrusted(
+                        new X509Certificate[] { rsaLeaf }, "RSA", testEngine);
+                    fail("Expected CertificateException in SSLEngine " +
+                        "checkServerTrusted for 2048-bit RSA cert");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("RSA key size"));
+                }
+                try {
+                    rsaTm.checkClientTrusted(
+                        new X509Certificate[] { rsaLeaf }, "RSA", testEngine);
+                    fail("Expected CertificateException in SSLEngine " +
+                        "checkClientTrusted for 2048-bit RSA cert");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("RSA key size"));
+                }
+                try {
+                    rsaTm.checkServerTrusted(
+                        new X509Certificate[] { rsaLeaf }, "RSA", testSock);
+                    fail("Expected CertificateException in SSLSocket " +
+                        "checkServerTrusted for 2048-bit RSA cert");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("RSA key size"));
+                }
+                try {
+                    rsaTm.checkClientTrusted(
+                        new X509Certificate[] { rsaLeaf }, "RSA", testSock);
+                    fail("Expected CertificateException in SSLSocket " +
+                        "checkClientTrusted for 2048-bit RSA cert");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("RSA key size"));
+                }
+
+                /* Trust anchor in KeyStore is exempt (direct, as root issuing
+                 * a compliant 3072-bit leaf, and sent in peer chain) */
+                rsaTm.checkServerTrusted(
+                    new X509Certificate[] {
+                        (X509Certificate)ca.getCertificate() }, "RSA");
+                rsaTm.checkServerTrusted(
+                    new X509Certificate[] { directLeaf3072 }, "RSA");
+                retChain = rsaTm.checkServerTrusted(
+                    new X509Certificate[] { directLeaf3072,
+                        (X509Certificate)ca.getCertificate() }, "RSA",
+                    "direct3072.example.com");
+                assertEquals(2, retChain.size());
+                assertEquals(directLeaf3072, retChain.get(0));
+                assertEquals(ca.getCertificate(), retChain.get(1));
+
+                /* Skip-and-continue path: interCert links by issuer DN so the
+                 * intermediate loop runs and skips interCert for key size,
+                 * while altLeaf3072 still verifies via altCa3072 in altKs */
+                retChain = altTm.checkServerTrusted(
+                    new X509Certificate[] { altLeaf3072, interCert },
+                    "RSA", "altleaf3072.example.com");
+                assertEquals(2, retChain.size());
+                assertEquals(altLeaf3072, retChain.get(0));
+                assertEquals(altCa3072.getCertificate(), retChain.get(1));
+
+                /* 4-level chain (root -> inter2048 -> inter3072 -> leaf3072):
+                 * undersized intermediate is two levels above leaf, exercising
+                 * the non-direct-issuer note message and cause chaining */
+                try {
+                    rsaTm.checkServerTrusted(
+                        new X509Certificate[] {
+                            deepLeaf3072, inter3072Cert, interCert }, "RSA");
+                    fail("Expected CertificateException for 4-level chain " +
+                        "with 2048-bit upper intermediate");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains(
+                        "intermediate CA skipped due to key size"));
+                    assertTrue(e.getCause() instanceof CertificateException);
+                }
+
+                /* 3-level chain with 2048-bit intermediate passes < 2048 */
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 2048");
+                rsaTm.checkServerTrusted(
+                    new X509Certificate[] { leaf3072, interCert }, "RSA");
+                rsaTm.checkClientTrusted(
+                    new X509Certificate[] { leaf3072, interCert }, "RSA");
+                retChain = rsaTm.checkServerTrusted(
+                    new X509Certificate[] { leaf3072, interCert }, "RSA",
+                    "leaf3072.example.com");
+                assertEquals(3, retChain.size());
+                assertEquals(leaf3072, retChain.get(0));
+                assertEquals(interCert, retChain.get(1));
+
+                /* Same chain fails with < 3072 because intermediate is 2048 */
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 3072");
+                try {
+                    rsaTm.checkServerTrusted(
+                        new X509Certificate[] { leaf3072, interCert }, "RSA");
+                    fail("Expected CertificateException for 2048-bit " +
+                        "intermediate with RSA keySize < 3072");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("RSA key size"));
+                    assertTrue(e.getCause() instanceof CertificateException);
+                }
+                try {
+                    rsaTm.checkClientTrusted(
+                        new X509Certificate[] { leaf3072, interCert }, "RSA");
+                    fail("Expected CertificateException in " +
+                        "checkClientTrusted for 2048-bit intermediate");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("RSA key size"));
+                    assertTrue(e.getCause() instanceof CertificateException);
+                }
+
+                /* Same chain passes when intermediate is a KeyStore anchor,
+                 * and fullChain includes the intermediate (size 3) rather
+                 * than skipping it in the intermediate loop */
+                retChain = pinnedInterTm.checkServerTrusted(
+                    new X509Certificate[] { leaf3072, interCert }, "RSA",
+                    "leaf3072.example.com");
+                assertEquals(3, retChain.size());
+                assertEquals(leaf3072, retChain.get(0));
+                assertEquals(interCert, retChain.get(1));
+                assertEquals(ca.getCertificate(), retChain.get(2));
+
+                /* EC key size limit must not reject an RSA leaf */
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "EC keySize < 384");
+                rsaTm.checkServerTrusted(
+                    new X509Certificate[] { rsaLeaf }, "RSA");
+            } finally {
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    origProp != null ? origProp : "");
+            }
+        }
+    }
+
+    /**
+     * Verify WolfSSLTrustX509 enforces EC key size limits from
+     * jdk.tls.disabledAlgorithms on leaf and intermediate certs, exempts
+     * KeyStore EC trust anchors, and does not apply RSA limits to EC certs.
+     */
+    @Test
+    public void testDisabledAlgorithmsEcKeySizeEnforcement()
+        throws Exception {
+
+        String origProp = null;
+        KeyStore eccSrvKs = null;
+        X509Certificate eccLeaf = null;
+        X509TrustManager eccTm = null;
+        KeyStore.PrivateKeyEntry ecCa = null;
+        KeyStore.PrivateKeyEntry ecInter256 = null;
+        X509Certificate ecInterCert = null;
+        X509Certificate ecLeaf384 = null;
+        X509Certificate ecDirectLeaf384 = null;
+        KeyStore ecChainKs = null;
+        X509TrustManager ecChainTm = null;
+        Enumeration<String> aliases = null;
+        String alias = null;
+        Certificate[] chain = null;
+
+        Assume.assumeTrue("ECC support required", WolfSSL.EccEnabled());
+
+        eccSrvKs = KeyStore.getInstance(tf.keyStoreType);
+        try (InputStream is = new FileInputStream(tf.serverECCJKS)) {
+            eccSrvKs.load(is, WolfSSLTestFactory.jksPass);
+        }
+        aliases = eccSrvKs.aliases();
+        while (aliases.hasMoreElements()) {
+            alias = aliases.nextElement();
+            if (eccSrvKs.isKeyEntry(alias)) {
+                chain = eccSrvKs.getCertificateChain(alias);
+                if (chain != null && chain.length > 0) {
+                    eccLeaf = (X509Certificate)chain[0];
+                    break;
+                }
+            }
+        }
+        assertNotNull("Expected EC leaf cert in serverECCJKS", eccLeaf);
+        eccTm = (X509TrustManager)tf.createTrustManager(
+            "SunX509", tf.caServerJKS, provider)[0];
+
+        ecCa = tf.generateCert("KeySize EC CA", true, null, null, "EC", 256);
+        ecDirectLeaf384 = (X509Certificate)tf.generateCert(
+            "ecdirect384.example.com", false, ecCa, null, "EC", 384)
+            .getCertificate();
+        ecInter256 = tf.generateCert("KeySize EC Inter 256", true, ecCa,
+            "keyCertSign,cRLSign", "EC", 256);
+        ecInterCert = (X509Certificate)ecInter256.getCertificate();
+        ecLeaf384 = (X509Certificate)tf.generateCert(
+            "ecleaf384.example.com", false, ecInter256, null, "EC", 384)
+            .getCertificate();
+        ecChainKs = KeyStore.getInstance(tf.keyStoreType);
+        ecChainKs.load(null, null);
+        ecChainKs.setCertificateEntry("ecca", ecCa.getCertificate());
+        ecChainTm = (X509TrustManager)tf.createTrustManager(
+            "SunX509", ecChainKs, provider)[0];
+
+        synchronized (WolfSSLTestFactory.jdkTlsDisabledAlgorithmsLock) {
+            origProp = Security.getProperty("jdk.tls.disabledAlgorithms");
+            try {
+                /* RSA key size limit must not reject an EC leaf */
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 4096");
+                eccTm.checkServerTrusted(
+                    new X509Certificate[] { eccLeaf }, "ECDSA");
+
+                /* 256-bit EC leaf passes with < 256, fails with < 384 */
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "EC keySize < 256");
+                eccTm.checkServerTrusted(
+                    new X509Certificate[] { eccLeaf }, "ECDSA");
+
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "EC keySize < 384");
+                try {
+                    eccTm.checkServerTrusted(
+                        new X509Certificate[] { eccLeaf }, "ECDSA");
+                    fail("Expected CertificateException for 256-bit EC " +
+                        "cert with EC keySize < 384");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("EC key size"));
+                }
+
+                /* 256-bit EC KeyStore trust anchor is exempt (both direct
+                 * and as root issuing a compliant 384-bit EC leaf) */
+                ecChainTm.checkServerTrusted(
+                    new X509Certificate[] {
+                        (X509Certificate)ecCa.getCertificate() }, "ECDSA");
+                ecChainTm.checkServerTrusted(
+                    new X509Certificate[] { ecDirectLeaf384 }, "ECDSA");
+
+                /* 3-level EC chain: 384-bit leaf with 256-bit intermediate
+                 * passes < 256 and fails < 384 due to intermediate */
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "EC keySize < 256");
+                ecChainTm.checkServerTrusted(
+                    new X509Certificate[] { ecLeaf384, ecInterCert },
+                    "ECDSA");
+
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "EC keySize < 384");
+                try {
+                    ecChainTm.checkServerTrusted(
+                        new X509Certificate[] { ecLeaf384, ecInterCert },
+                        "ECDSA");
+                    fail("Expected CertificateException for 256-bit EC " +
+                        "intermediate with EC keySize < 384");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("EC key size"));
+                    assertTrue(e.getCause() instanceof CertificateException);
+                }
+
+                /* Both RSA and EC limits active together on a mixed chain:
+                 * 2048-bit RSA intermediate issuing 384-bit EC leaf, and
+                 * 3072-bit RSA root issuing 256-bit EC leaf */
+                KeyStore.PrivateKeyEntry mixedRoot = tf.generateCert(
+                    "Mixed KeySize Root", true, null, null, "RSA", 3072);
+                KeyStore.PrivateKeyEntry mixedRsaInter = tf.generateCert(
+                    "Mixed RSA Inter 2048", true, mixedRoot,
+                    "keyCertSign,cRLSign", "RSA", 2048);
+                X509Certificate mixedEcLeaf384 = (X509Certificate)
+                    tf.generateCert("mixedec384.example.com", false,
+                        mixedRsaInter, null, "EC", 384).getCertificate();
+                X509Certificate mixedEcLeaf256 = (X509Certificate)
+                    tf.generateCert("mixedec256.example.com", false,
+                        mixedRoot, null, "EC", 256).getCertificate();
+                KeyStore mixedKs = KeyStore.getInstance(tf.keyStoreType);
+                mixedKs.load(null, null);
+                mixedKs.setCertificateEntry("root",
+                    mixedRoot.getCertificate());
+                X509TrustManager mixedTm = (X509TrustManager)
+                    tf.createTrustManager("SunX509", mixedKs, provider)[0];
+
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 3072, EC keySize < 384");
+                try {
+                    mixedTm.checkServerTrusted(new X509Certificate[] {
+                        mixedEcLeaf384,
+                        (X509Certificate)mixedRsaInter.getCertificate() },
+                        "ECDSA");
+                    fail("Expected CertificateException for 2048-bit RSA " +
+                        "intermediate under combined RSA+EC limits");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("RSA key size"));
+                }
+                try {
+                    mixedTm.checkServerTrusted(new X509Certificate[] {
+                        mixedEcLeaf256 }, "ECDSA");
+                    fail("Expected CertificateException for 256-bit EC " +
+                        "leaf under combined RSA+EC limits");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("EC key size"));
+                }
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 2048, EC keySize < 256");
+                mixedTm.checkServerTrusted(new X509Certificate[] {
+                    mixedEcLeaf384,
+                    (X509Certificate)mixedRsaInter.getCertificate() },
+                    "ECDSA");
+                mixedTm.checkServerTrusted(new X509Certificate[] {
+                    mixedEcLeaf256 }, "ECDSA");
+            } finally {
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    origProp != null ? origProp : "");
+            }
+        }
+    }
+
+    /**
+     * Create an opaque PublicKey with the given algorithm name and optional
+     * DER encoding (does not implement RSAPublicKey or ECPublicKey).
+     */
+    private static PublicKey makeOpaqueKey(final String alg,
+        final byte[] encoded) {
+        return new PublicKey() {
+            @Override
+            public String getAlgorithm() {
+                return alg;
+            }
+            @Override
+            public String getFormat() {
+                return (encoded != null) ? "X.509" : null;
+            }
+            @Override
+            public byte[] getEncoded() {
+                return encoded;
+            }
+        };
+    }
+
+    /**
+     * Verify WolfSSLTrustX509 fails closed for null PublicKey, null RSA
+     * modulus, null ECParameterSpec, and undecodable opaque RSA/RSASSA-PSS/EC
+     * keys (exempting KeyStore trust anchors), decodes encodable opaque keys,
+     * skips undecodable intermediates, enforces trustPeerCertEnabled on
+     * pinned non-CA leaves, and uses the neutral note message when a same-DN
+     * skipped intermediate did not actually sign the peer.
+     */
+    @Test
+    public void testDisabledAlgorithmsNullKeyAndParamsRejection()
+        throws Exception {
+
+        String origProp = null;
+        KeyStore.PrivateKeyEntry ca = null;
+        KeyStore.PrivateKeyEntry inter = null;
+        KeyStore.PrivateKeyEntry otherSameDn = null;
+        X509Certificate caCert = null;
+        X509Certificate interCert = null;
+        X509Certificate leaf = null;
+        X509Certificate interLeaf = null;
+        X509Certificate otherDnLeaf = null;
+        X509Certificate nullKeyLeaf = null;
+        X509Certificate nullKeyAnchor = null;
+        X509Certificate nullKeyInter = null;
+        X509Certificate nullModLeaf = null;
+        X509Certificate nullModAnchor = null;
+        X509Certificate nullEcParamsLeaf = null;
+        X509Certificate nullEcParamsAnchor = null;
+        RSAPublicKey nullModRsaKey = null;
+        ECPublicKey nullParamsEcKey = null;
+        KeyStore ks = null;
+        X509TrustManager tm = null;
+
+        ca = tf.generateCert("NullKey Test CA", true, null, null, 2048);
+        caCert = (X509Certificate)ca.getCertificate();
+        leaf = (X509Certificate)tf.generateCert(
+            "nullkey.example.com", false, ca, null, 2048).getCertificate();
+        inter = tf.generateCert("NullKey Test Inter", true, ca,
+            "keyCertSign,cRLSign", 2048);
+        interCert = (X509Certificate)inter.getCertificate();
+        interLeaf = (X509Certificate)tf.generateCert(
+            "nullinterleaf.example.com", false, inter, null, 2048)
+            .getCertificate();
+
+        /* Same subject DN as inter, but different key not in KeyStore */
+        otherSameDn = tf.generateCert("NullKey Test Inter", true, null, null,
+            2048);
+        otherDnLeaf = (X509Certificate)tf.generateCert(
+            "otherdn.example.com", false, otherSameDn, null, 3072)
+            .getCertificate();
+
+        nullModRsaKey = new RSAPublicKey() {
+            @Override
+            public BigInteger getModulus() {
+                return null;
+            }
+            @Override
+            public BigInteger getPublicExponent() {
+                return BigInteger.valueOf(65537);
+            }
+            @Override
+            public String getAlgorithm() {
+                return "RSA";
+            }
+            @Override
+            public String getFormat() {
+                return null;
+            }
+            @Override
+            public byte[] getEncoded() {
+                return null;
+            }
+        };
+
+        nullParamsEcKey = new ECPublicKey() {
+            @Override
+            public ECPoint getW() {
+                return null;
+            }
+            @Override
+            public ECParameterSpec getParams() {
+                return null;
+            }
+            @Override
+            public String getAlgorithm() {
+                return "EC";
+            }
+            @Override
+            public String getFormat() {
+                return null;
+            }
+            @Override
+            public byte[] getEncoded() {
+                return null;
+            }
+        };
+
+        nullKeyLeaf = new PublicKeyOverrideCert(leaf, null);
+        nullKeyAnchor = new PublicKeyOverrideCert(caCert, null);
+        nullKeyInter = new PublicKeyOverrideCert(interCert, null);
+        nullModLeaf = new PublicKeyOverrideCert(leaf, nullModRsaKey);
+        nullModAnchor = new PublicKeyOverrideCert(caCert, nullModRsaKey);
+        nullEcParamsLeaf = new PublicKeyOverrideCert(leaf, nullParamsEcKey);
+        nullEcParamsAnchor = new PublicKeyOverrideCert(caCert,
+            nullParamsEcKey);
+
+        ks = KeyStore.getInstance(tf.keyStoreType);
+        ks.load(null, null);
+        ks.setCertificateEntry("ca", caCert);
+        tm = (X509TrustManager)tf.createTrustManager(
+            "SunX509", ks, provider)[0];
+
+        synchronized (WolfSSLTestFactory.jdkTlsDisabledAlgorithmsLock) {
+            origProp = Security.getProperty("jdk.tls.disabledAlgorithms");
+            try {
+                /* Null public key: non-anchor fails closed, anchor passes */
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 2048");
+                try {
+                    tm.checkServerTrusted(
+                        new X509Certificate[] { nullKeyLeaf }, "RSA");
+                    fail("Expected CertificateException for null public key");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("public key"));
+                }
+                tm.checkServerTrusted(
+                    new X509Certificate[] { nullKeyAnchor }, "RSA");
+
+                /* Null public key on intermediate: skipped in loop, peer
+                 * fails with neutral note since nullKeyInter has null key */
+                try {
+                    tm.checkServerTrusted(
+                        new X509Certificate[] { interLeaf, nullKeyInter },
+                        "RSA");
+                    fail("Expected CertificateException for null-key inter");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains(
+                        "intermediate CA skipped due to key size"));
+                    assertTrue(e.getCause() instanceof CertificateException);
+                }
+
+                /* Null RSA modulus: non-anchor fails closed, anchor passes */
+                try {
+                    tm.checkServerTrusted(
+                        new X509Certificate[] { nullModLeaf }, "RSA");
+                    fail("Expected CertificateException for null RSA modulus");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("RSA key size"));
+                }
+                tm.checkServerTrusted(
+                    new X509Certificate[] { nullModAnchor }, "RSA");
+
+                /* Same-DN skipped intermediate that did NOT sign the peer:
+                 * must report neutral note message, not direct-issuer cause */
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 3072");
+                try {
+                    tm.checkServerTrusted(
+                        new X509Certificate[] { otherDnLeaf, interCert },
+                        "RSA");
+                    fail("Expected CertificateException for non-signing inter");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains(
+                        "intermediate CA skipped due to key size"));
+                    assertTrue(e.getCause() instanceof CertificateException);
+                }
+
+                /* Null ECParameterSpec: non-anchor fails closed, anchor ok */
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "EC keySize < 256");
+                try {
+                    tm.checkServerTrusted(
+                        new X509Certificate[] { nullEcParamsLeaf }, "ECDSA");
+                    fail("Expected CertificateException for null EC params");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("EC key size"));
+                }
+                tm.checkServerTrusted(
+                    new X509Certificate[] { nullEcParamsAnchor }, "ECDSA");
+
+                /* Opaque RSA PublicKey: undecodable fails closed / anchor ok,
+                 * decodable enforces real 2048-bit size */
+                PublicKey opaqueRsaNull = makeOpaqueKey("RSA", null);
+                PublicKey opaqueRsaEnc = makeOpaqueKey("RSA",
+                    leaf.getPublicKey().getEncoded());
+                X509Certificate opaqueLeaf =
+                    new PublicKeyOverrideCert(leaf, opaqueRsaNull);
+                X509Certificate opaqueAnchor =
+                    new PublicKeyOverrideCert(caCert, opaqueRsaNull);
+                X509Certificate opaqueDecodable =
+                    new PublicKeyOverrideCert(leaf, opaqueRsaEnc);
+
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 2048");
+                try {
+                    tm.checkServerTrusted(
+                        new X509Certificate[] { opaqueLeaf }, "RSA");
+                    fail("Expected CertificateException for opaque RSA key");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("RSA key size"));
+                }
+                tm.checkServerTrusted(
+                    new X509Certificate[] { opaqueAnchor }, "RSA");
+                tm.checkServerTrusted(
+                    new X509Certificate[] { opaqueDecodable }, "RSA");
+
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 3072");
+                try {
+                    tm.checkServerTrusted(
+                        new X509Certificate[] { opaqueDecodable }, "RSA");
+                    fail("Expected CertificateException for decoded 2048-bit " +
+                        "opaque RSA key under < 3072");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("RSA key size"));
+                }
+
+                /* Opaque RSASSA-PSS key (tests checkCertKeySize branch without
+                 * needing native RSA-PSS support) */
+                PublicKey opaquePss = makeOpaqueKey("RSASSA-PSS", null);
+                X509Certificate opaquePssLeaf =
+                    new PublicKeyOverrideCert(leaf, opaquePss);
+                X509Certificate opaquePssAnchor =
+                    new PublicKeyOverrideCert(caCert, opaquePss);
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 2048");
+                try {
+                    tm.checkServerTrusted(
+                        new X509Certificate[] { opaquePssLeaf }, "RSA");
+                    fail("Expected CertificateException for opaque PSS");
+                } catch (CertificateException e) {
+                    assertTrue(e.getMessage().contains("RSA key size"));
+                }
+                tm.checkServerTrusted(
+                    new X509Certificate[] { opaquePssAnchor }, "RSA");
+
+                /* Non-CA self-signed 2048-bit leaf pinned in KeyStore:
+                 * exempt only when WolfSSL.trustPeerCertEnabled() is true */
+                X509Certificate nonCaLeaf = (X509Certificate)tf.generateCert(
+                    "pinned-nonca.example.com", false, null, null, 2048)
+                    .getCertificate();
+                KeyStore nonCaKs = KeyStore.getInstance(tf.keyStoreType);
+                nonCaKs.load(null, null);
+                /* Include a real CA so initial CertManagerLoadCAKeyStore
+                 * succeeds when trustPeerCertEnabled() is false */
+                nonCaKs.setCertificateEntry("ca", caCert);
+                nonCaKs.setCertificateEntry("nonca", nonCaLeaf);
+                X509TrustManager nonCaTm = (X509TrustManager)
+                    tf.createTrustManager("SunX509", nonCaKs, provider)[0];
+
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 3072");
+                if (WolfSSL.trustPeerCertEnabled()) {
+                    nonCaTm.checkServerTrusted(
+                        new X509Certificate[] { nonCaLeaf }, "RSA");
+                } else {
+                    try {
+                        nonCaTm.checkServerTrusted(
+                            new X509Certificate[] { nonCaLeaf }, "RSA");
+                        fail("Expected CertificateException for pinned " +
+                            "non-CA leaf without WOLFSSL_TRUST_PEER_CERT");
+                    } catch (CertificateException e) {
+                        assertTrue(e.getMessage().contains("RSA key size"));
+                    }
+                }
+
+                /* Opaque EC PublicKey: decodable enforces 256-bit size,
+                 * undecodable fails closed for non-anchor and passes anchor */
+                if (WolfSSL.EccEnabled()) {
+                    KeyStore.PrivateKeyEntry ecCa = tf.generateCert(
+                        "Opaque EC CA", true, null, null, "EC", 256);
+                    X509Certificate ecCaCert =
+                        (X509Certificate)ecCa.getCertificate();
+                    X509Certificate ecLeaf = (X509Certificate)tf.generateCert(
+                        "opaqueec.example.com", false, ecCa, null, "EC", 256)
+                        .getCertificate();
+                    KeyStore ecKs = KeyStore.getInstance(tf.keyStoreType);
+                    ecKs.load(null, null);
+                    ecKs.setCertificateEntry("ecca", ecCaCert);
+                    X509TrustManager ecTm = (X509TrustManager)
+                        tf.createTrustManager("SunX509", ecKs, provider)[0];
+
+                    PublicKey opaqueEcNull = makeOpaqueKey("EC", null);
+                    PublicKey opaqueEcEnc = makeOpaqueKey("EC",
+                        ecLeaf.getPublicKey().getEncoded());
+                    X509Certificate opaqueEcNullLeaf =
+                        new PublicKeyOverrideCert(ecLeaf, opaqueEcNull);
+                    X509Certificate opaqueEcNullAnchor =
+                        new PublicKeyOverrideCert(ecCaCert, opaqueEcNull);
+                    X509Certificate opaqueEcDecodable =
+                        new PublicKeyOverrideCert(ecLeaf, opaqueEcEnc);
+
+                    Security.setProperty("jdk.tls.disabledAlgorithms",
+                        "EC keySize < 256");
+                    try {
+                        ecTm.checkServerTrusted(
+                            new X509Certificate[] { opaqueEcNullLeaf },
+                            "ECDSA");
+                        fail("Expected CertificateException for opaque EC key");
+                    } catch (CertificateException e) {
+                        assertTrue(e.getMessage().contains("EC key size"));
+                    }
+                    ecTm.checkServerTrusted(
+                        new X509Certificate[] { opaqueEcNullAnchor }, "ECDSA");
+                    ecTm.checkServerTrusted(
+                        new X509Certificate[] { opaqueEcDecodable }, "ECDSA");
+
+                    Security.setProperty("jdk.tls.disabledAlgorithms",
+                        "EC keySize < 384");
+                    try {
+                        ecTm.checkServerTrusted(
+                            new X509Certificate[] { opaqueEcDecodable },
+                            "ECDSA");
+                        fail("Expected CertificateException for decoded " +
+                            "256-bit opaque EC key under < 384");
+                    } catch (CertificateException e) {
+                        assertTrue(e.getMessage().contains("EC key size"));
+                    }
+                }
+
+                /* Malformed/overflowing key size limit fails closed */
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 99999999999");
+                try {
+                    tm.checkServerTrusted(
+                        new X509Certificate[] { leaf }, "RSA");
+                    fail("Expected CertificateException for overflowing limit");
+                } catch (CertificateException e) {
+                    assertTrue(e.getCause() instanceof NumberFormatException);
+                }
+            } finally {
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    origProp != null ? origProp : "");
+            }
+        }
+    }
+
+    /**
+     * Verify end-to-end TLS handshakes with WolfSSLTrustX509:
+     * - 2048-bit RSA leaf and intermediate pass < 2048 and reject < 3072
+     * - 2048-bit RSA KeyStore trust anchor signing a 3072-bit leaf passes
+     *   under RSA keySize < 3072 via TrustManager anchor exemption
+     * - 256-bit EC leaf passes < 256 and rejects < 384 (when ECC is enabled)
+     */
+    @Test
+    public void testTlsHandshakeEnforcesPeerKeySizeLimits() throws Exception {
+
+        String origProp = null;
+        KeyStore.PrivateKeyEntry ca = null;
+        KeyStore.PrivateKeyEntry ca2048 = null;
+        KeyStore.PrivateKeyEntry serverEntry = null;
+        KeyStore.PrivateKeyEntry hsInter2048 = null;
+        KeyStore.PrivateKeyEntry hsLeaf3072 = null;
+        KeyStore.PrivateKeyEntry anchorLeaf3072 = null;
+        KeyStore.PrivateKeyEntry ecCa384 = null;
+        KeyStore.PrivateKeyEntry ecServer256 = null;
+        KeyStore serverKs = null;
+        KeyStore interServerKs = null;
+        KeyStore anchorServerKs = null;
+        KeyStore ecServerKs = null;
+        KeyStore clientKs = null;
+        KeyStore ecClientKs = null;
+        KeyManagerFactory kmf = null;
+        TrustManagerFactory tmf = null;
+        SSLContext serverCtx = null;
+        SSLContext interServerCtx = null;
+        SSLContext anchorServerCtx = null;
+        SSLContext ecServerCtx = null;
+        SSLContext clientCtx = null;
+
+        ca = tf.generateCert("Handshake KeySize CA", true, null, null, 3072);
+        ca2048 = tf.generateCert("Handshake Anchor CA 2048", true, null, null,
+            2048);
+        serverEntry = tf.generateCert("localhost", false, ca, null, 2048);
+        hsInter2048 = tf.generateCert("Handshake Inter 2048", true, ca,
+            "keyCertSign,cRLSign", 2048);
+        hsLeaf3072 = tf.generateCert("localhost", false, hsInter2048, null,
+            3072);
+        anchorLeaf3072 = tf.generateCert("localhost", false, ca2048, null,
+            3072);
+
+        serverKs = KeyStore.getInstance(tf.keyStoreType);
+        serverKs.load(null, null);
+        serverKs.setKeyEntry("server", serverEntry.getPrivateKey(),
+            WolfSSLTestFactory.jksPass,
+            new Certificate[] { serverEntry.getCertificate() });
+
+        interServerKs = KeyStore.getInstance(tf.keyStoreType);
+        interServerKs.load(null, null);
+        interServerKs.setKeyEntry("server", hsLeaf3072.getPrivateKey(),
+            WolfSSLTestFactory.jksPass, new Certificate[] {
+                hsLeaf3072.getCertificate(), hsInter2048.getCertificate() });
+
+        anchorServerKs = KeyStore.getInstance(tf.keyStoreType);
+        anchorServerKs.load(null, null);
+        anchorServerKs.setKeyEntry("server", anchorLeaf3072.getPrivateKey(),
+            WolfSSLTestFactory.jksPass,
+            new Certificate[] { anchorLeaf3072.getCertificate() });
+
+        clientKs = KeyStore.getInstance(tf.keyStoreType);
+        clientKs.load(null, null);
+        clientKs.setCertificateEntry("ca", ca.getCertificate());
+        clientKs.setCertificateEntry("ca2048", ca2048.getCertificate());
+
+        if (WolfSSL.EccEnabled()) {
+            ecCa384 = tf.generateCert("Handshake EC CA 384", true, null, null,
+                "EC", 384);
+            ecServer256 = tf.generateCert("localhost", false, ecCa384, null,
+                "EC", 256);
+
+            ecServerKs = KeyStore.getInstance(tf.keyStoreType);
+            ecServerKs.load(null, null);
+            ecServerKs.setKeyEntry("server", ecServer256.getPrivateKey(),
+                WolfSSLTestFactory.jksPass,
+                new Certificate[] { ecServer256.getCertificate() });
+
+            ecClientKs = KeyStore.getInstance(tf.keyStoreType);
+            ecClientKs.load(null, null);
+            ecClientKs.setCertificateEntry("ecca", ecCa384.getCertificate());
+        }
+
+        synchronized (WolfSSLTestFactory.jdkTlsDisabledAlgorithmsLock) {
+            origProp = Security.getProperty("jdk.tls.disabledAlgorithms");
+            try {
+                /* Initialize servers without key size limits */
+                Security.setProperty("jdk.tls.disabledAlgorithms", "");
+                kmf = KeyManagerFactory.getInstance("SunX509", provider);
+                kmf.init(serverKs, WolfSSLTestFactory.jksPass);
+                serverCtx = SSLContext.getInstance("TLS", provider);
+                serverCtx.init(kmf.getKeyManagers(), null, null);
+
+                kmf = KeyManagerFactory.getInstance("SunX509", provider);
+                kmf.init(interServerKs, WolfSSLTestFactory.jksPass);
+                interServerCtx = SSLContext.getInstance("TLS", provider);
+                interServerCtx.init(kmf.getKeyManagers(), null, null);
+
+                kmf = KeyManagerFactory.getInstance("SunX509", provider);
+                kmf.init(anchorServerKs, WolfSSLTestFactory.jksPass);
+                anchorServerCtx = SSLContext.getInstance("TLS", provider);
+                anchorServerCtx.init(kmf.getKeyManagers(), null, null);
+
+                /* Positive control: RSA keySize < 2048 allows 2048-bit peer
+                 * and 2048-bit intermediate */
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 2048");
+                tmf = TrustManagerFactory.getInstance("PKIX", provider);
+                tmf.init(clientKs);
+                clientCtx = SSLContext.getInstance("TLS", provider);
+                clientCtx.init(null, tmf.getTrustManagers(), null);
+                runSingleHandshake(serverCtx, clientCtx, null);
+                runSingleHandshake(interServerCtx, clientCtx, null);
+
+                /* Regression check: RSA keySize < 3072 rejects 2048-bit peer
+                 * and 2048-bit intermediate, while 2048-bit KeyStore anchor
+                 * issuing a 3072-bit leaf succeeds via anchor exemption */
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    "RSA keySize < 3072");
+                tmf = TrustManagerFactory.getInstance("PKIX", provider);
+                tmf.init(clientKs);
+                clientCtx = SSLContext.getInstance("TLS", provider);
+                clientCtx.init(null, tmf.getTrustManagers(), null);
+                runSingleHandshake(serverCtx, clientCtx, "RSA key size");
+                runSingleHandshake(interServerCtx, clientCtx, "RSA key size");
+                runSingleHandshake(anchorServerCtx, clientCtx, null);
+
+                if (WolfSSL.EccEnabled()) {
+                    Security.setProperty("jdk.tls.disabledAlgorithms", "");
+                    kmf = KeyManagerFactory.getInstance("SunX509", provider);
+                    kmf.init(ecServerKs, WolfSSLTestFactory.jksPass);
+                    ecServerCtx = SSLContext.getInstance("TLS", provider);
+                    ecServerCtx.init(kmf.getKeyManagers(), null, null);
+
+                    /* EC keySize < 256 allows 256-bit EC peer */
+                    Security.setProperty("jdk.tls.disabledAlgorithms",
+                        "EC keySize < 256");
+                    tmf = TrustManagerFactory.getInstance("PKIX", provider);
+                    tmf.init(ecClientKs);
+                    clientCtx = SSLContext.getInstance("TLS", provider);
+                    clientCtx.init(null, tmf.getTrustManagers(), null);
+                    runSingleHandshake(ecServerCtx, clientCtx, null);
+
+                    /* EC keySize < 384 rejects 256-bit EC peer */
+                    Security.setProperty("jdk.tls.disabledAlgorithms",
+                        "EC keySize < 384");
+                    tmf = TrustManagerFactory.getInstance("PKIX", provider);
+                    tmf.init(ecClientKs);
+                    clientCtx = SSLContext.getInstance("TLS", provider);
+                    clientCtx.init(null, tmf.getTrustManagers(), null);
+                    runSingleHandshake(ecServerCtx, clientCtx, "EC key size");
+                }
+            } finally {
+                Security.setProperty("jdk.tls.disabledAlgorithms",
+                    origProp != null ? origProp : "");
+            }
+        }
+    }
+
+    /**
+     * Run a single loopback TLS handshake and assert either success
+     * (expectedErrSubstr == null) or a handshake failure caused by a
+     * CertificateException containing expectedErrSubstr.
+     */
+    private void runSingleHandshake(SSLContext serverCtx,
+        SSLContext clientCtx, String expectedErrSubstr) throws Exception {
+
+        SSLServerSocket serverSock = null;
+        SSLSocket clientSock = null;
+        Thread serverThread = null;
+        final SSLServerSocket srvRef;
+        final AtomicReference<Throwable> serverErr = new AtomicReference<>();
+        String msg = null;
+
+        serverSock = WolfSSLTestFactory.createServerSocket(serverCtx, 0);
+        serverSock.setSoTimeout(5000);
+        srvRef = serverSock;
+
+        serverThread = new Thread(() -> {
+            try (SSLSocket s = (SSLSocket)srvRef.accept()) {
+                s.setSoTimeout(5000);
+                s.startHandshake();
+            } catch (Throwable t) {
+                serverErr.set(t);
+            }
+        });
+        serverThread.start();
+
+        try {
+            clientSock = (SSLSocket)clientCtx.getSocketFactory()
+                .createSocket("127.0.0.1", serverSock.getLocalPort());
+            clientSock.setSoTimeout(5000);
+            if (expectedErrSubstr != null) {
+                try {
+                    clientSock.startHandshake();
+                    fail("Expected SSLHandshakeException for undersized " +
+                        "peer certificate (" + expectedErrSubstr + ")");
+                } catch (SSLHandshakeException e) {
+                    assertTrue("Expected CertificateException cause, got: " +
+                        e.getCause(),
+                        e.getCause() instanceof CertificateException);
+                    msg = e.getCause().getMessage();
+                    assertTrue("Expected '" + expectedErrSubstr +
+                        "' in message, got: " + msg,
+                        msg != null && msg.contains(expectedErrSubstr));
+                }
+            } else {
+                clientSock.startHandshake();
+                /* Wait for server handshake to complete before closing client
+                 * socket (in TLS 1.3 client finishes before server reads
+                 * client Finished) */
+                serverThread.join(5000);
+            }
+        } finally {
+            if (clientSock != null) {
+                clientSock.close();
+            }
+            serverSock.close();
+            serverThread.join(5000);
+        }
+
+        assertFalse("Server handshake thread did not exit",
+            serverThread.isAlive());
+        if (expectedErrSubstr == null && serverErr.get() != null) {
+            fail("Unexpected server handshake error: " + serverErr.get());
         }
     }
 }
