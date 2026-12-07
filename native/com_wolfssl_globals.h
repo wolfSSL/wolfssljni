@@ -19,10 +19,16 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335, USA
  */
 
-#include <jni.h>
-
 #ifndef _Included_com_wolfssl_globals
 #define _Included_com_wolfssl_globals
+
+#include <jni.h>
+#ifdef WOLFSSL_USER_SETTINGS
+    #include <wolfssl/wolfcrypt/settings.h>
+#else
+    #include <wolfssl/options.h>
+#endif
+#include <wolfssl/ssl.h>
 
 /* global JavaVM reference for JNIEnv lookup */
 extern JavaVM* g_vm;
@@ -104,5 +110,12 @@ void NativeCrlCbMutexFree(void);
 /* Lock/unlock the missing-CRL callback mutex. */
 int NativeCrlCbLock(void);
 int NativeCrlCbUnlock(void);
+
+#if !defined(WOLFCRYPT_ONLY) && !defined(NO_CERTS) && defined(OPENSSL_EXTRA)
+/* Set basicConstraints pathlen compatible with both pre-PR #12172 wolfSSL
+ * (which reads pathlen->length directly) and post-PR #12172 wolfSSL (which
+ * decodes via wolfSSL_ASN1_INTEGER_get()). */
+int NativeX509SetPathLen(WOLFSSL_ASN1_INTEGER* pathlenInt, int pathLen);
+#endif
 
 #endif

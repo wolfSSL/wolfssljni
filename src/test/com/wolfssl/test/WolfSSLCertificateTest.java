@@ -25,6 +25,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -1259,6 +1260,7 @@ public class WolfSSLCertificateTest {
             testCertGen_CASigned_UsingBuffers();
             testCertGen_CASigned_UsingJavaClasses();
             testCertGen_SelfSigned_WithPathLen();
+            testCertGen_SelfSigned_SerialNumberRoundTrip();
         }
     }
 
@@ -2629,51 +2631,269 @@ public class WolfSSLCertificateTest {
         KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
         kpg.initialize(2048);
         KeyPair keyPair = kpg.generateKeyPair();
-        x509.setPublicKey(keyPair.getPublic());
 
-        /* Set Extensions */
-        if (WolfSSL.getLibVersionHex() > 0x05006003) {
-            x509.addExtension(WolfSSL.NID_key_usage,
-                "digitalSignature,cRLSign,keyCertSign", true);
-            x509.addExtension(WolfSSL.NID_ext_key_usage,
-                "clientAuth,serverAuth,OCSPSigning", false);
-        }
-
-        /* Basic Constraints: CA=true, pathLen=0. Skip test if
-         * pathLen support not compiled in (older wolfSSL). */
-        try {
-            x509.addExtension(WolfSSL.NID_basic_constraints, true, 0, true);
-        } catch (WolfSSLException e) {
-            if (isNotCompiledIn(e)) {
-                subjectName.free();
-                x509.free();
-                return;
+        /* Test pathLen=0, non-zero (2, 3), and max supported value (127,
+         * wolfSSL enforces 7-bit pathLength < 128). */
+        int[] pathLens = { 0, 2, 3, 127 };
+        for (int expectedPathLen : pathLens) {
+            WolfSSLCertificate cert = (expectedPathLen == 0) ? x509 :
+                new WolfSSLCertificate();
+            if (expectedPathLen != 0) {
+                cert.setNotBefore(notBefore);
+                cert.setNotAfter(notAfter);
+                cert.setSerialNumber(BigInteger.valueOf(99999 +
+                    expectedPathLen));
+                cert.setSubjectName(subjectName);
             }
-            throw e;
+            cert.setPublicKey(keyPair.getPublic());
+
+            /* Set Extensions */
+            if (WolfSSL.getLibVersionHex() > 0x05006003) {
+                cert.addExtension(WolfSSL.NID_key_usage,
+                    "digitalSignature,cRLSign,keyCertSign", true);
+                cert.addExtension(WolfSSL.NID_ext_key_usage,
+                    "clientAuth,serverAuth,OCSPSigning", false);
+            }
+
+            /* Basic Constraints: CA=true, pathLen=expectedPathLen. Skip test
+             * if pathLen support not compiled in (older wolfSSL). */
+            try {
+                cert.addExtension(WolfSSL.NID_basic_constraints, true,
+                    expectedPathLen, true);
+            } catch (WolfSSLException e) {
+                if (isNotCompiledIn(e)) {
+                    subjectName.free();
+                    cert.free();
+                    return;
+                }
+                throw e;
+            }
+
+            /* Sign cert, self-signed */
+            cert.signCert(keyPair.getPrivate(), "SHA256");
+
+            /* Output to DER */
+            byte[] derCert = cert.getDer();
+            assertNotNull(derCert);
+            assertTrue(derCert.length > 0);
+
+            /* Re-load generated cert and verify pathLen */
+            WolfSSLCertificate reloaded = new WolfSSLCertificate(derCert,
+                WolfSSL.SSL_FILETYPE_ASN1);
+            assertNotNull(reloaded);
+            assertEquals(1, reloaded.isCA());
+            assertEquals(expectedPathLen, reloaded.getPathLen());
+
+            /* Sanity check generated cert buffers */
+            sanityCheckCertFileBytes(derCert, WolfSSL.SSL_FILETYPE_ASN1);
+
+            /* Free native memory */
+            reloaded.free();
+            cert.free();
         }
 
-        /* Sign cert, self-signed */
-        x509.signCert(keyPair.getPrivate(), "SHA256");
-
-        /* Output to DER */
-        byte[] derCert = x509.getDer();
-        assertNotNull(derCert);
-        assertTrue(derCert.length > 0);
-
-        /* Re-load generated cert and verify pathLen */
-        WolfSSLCertificate reloaded = new WolfSSLCertificate(derCert,
-            WolfSSL.SSL_FILETYPE_ASN1);
-        assertNotNull(reloaded);
-        assertEquals(1, reloaded.isCA());
-        assertEquals(0, reloaded.getPathLen());
-
-        /* Sanity check generated cert buffers */
-        sanityCheckCertFileBytes(derCert, WolfSSL.SSL_FILETYPE_ASN1);
-
-        /* Free native memory */
-        reloaded.free();
         subjectName.free();
-        x509.free();
+    }
+
+    /* Verify setSerialNumber() round-trips through DER encoding on both
+     * pre-PR #12172 and post-PR #12172 wolfSSL ASN1_INTEGER formats,
+     * including small values and high-bit-set values with leading 0x00. */
+    private void testCertGen_SelfSigned_SerialNumberRoundTrip()
+        throws WolfSSLException, WolfSSLJNIException, IOException,
+               CertificateException, NoSuchAlgorithmException {
+
+        Instant now = Instant.now();
+        final Date notBefore = Date.from(now);
+        final Date notAfter = Date.from(now.plus(Duration.ofDays(365)));
+        WolfSSLX509Name subjectName = GenerateTestSubjectName();
+        assertNotNull(subjectName);
+
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair keyPair = kpg.generateKeyPair();
+
+        BigInteger[] serials = new BigInteger[] {
+            BigInteger.ONE,
+            BigInteger.valueOf(12345),
+            BigInteger.valueOf(0xFF),
+            new BigInteger("80112233445566778899AABBCCDDEEFF", 16),
+            /* Max RFC 5280 20-octet positive serial (high bit clear) */
+            new BigInteger("7F112233445566778899AABBCCDDEEFF00112233", 16),
+            /* Max 19-octet magnitude with high bit set (20 DER octets
+             * including the 0x00 sign pad) */
+            new BigInteger("80112233445566778899AABBCCDDEEFF001122", 16)
+        };
+
+        /* Serials exceeding RFC 5280's 20-octet DER INTEGER limit must fail
+         * in setSerialNumber() and never silently truncate:
+         * - 20-octet value with high bit set (21 DER octets with 0x00 pad)
+         * - 21-octet value with high bit clear
+         * - 33-octet value exceeding EXTERNAL_SERIAL_SIZE */
+        BigInteger[] oversizedSerials = new BigInteger[] {
+            new BigInteger("80112233445566778899AABBCCDDEEFF00112233", 16),
+            new BigInteger("01112233445566778899AABBCCDDEEFF0011223344", 16),
+            new BigInteger(
+                "01112233445566778899AABBCCDDEEFF" +
+                "00112233445566778899AABBCCDDEEFF00", 16)
+        };
+
+        BigInteger[] nonPositiveSerials = new BigInteger[] {
+            BigInteger.ZERO,
+            BigInteger.valueOf(-1),
+            BigInteger.valueOf(-128),
+            BigInteger.valueOf(-256)
+        };
+
+        try {
+            for (BigInteger expectedSerial : serials) {
+                WolfSSLCertificate cert = new WolfSSLCertificate();
+                WolfSSLCertificate reloaded = null;
+                try {
+                    cert.setNotBefore(notBefore);
+                    cert.setNotAfter(notAfter);
+                    cert.setSerialNumber(expectedSerial);
+                    cert.setSubjectName(subjectName);
+                    cert.setPublicKey(keyPair.getPublic());
+                    cert.signCert(keyPair.getPrivate(), "SHA256");
+
+                    byte[] derCert = cert.getDer();
+                    assertNotNull(derCert);
+                    assertTrue(derCert.length > 0);
+
+                    reloaded = new WolfSSLCertificate(derCert,
+                        WolfSSL.SSL_FILETYPE_ASN1);
+                    assertEquals(expectedSerial,
+                        reloaded.getX509Certificate().getSerialNumber());
+                    assertEquals(expectedSerial, reloaded.getSerial());
+
+                    /* Stale-DER fallback: overwrite serial with a different
+                     * high-bit value without re-signing, getSerial() must
+                     * return the new value rather than the stale DER serial */
+                    BigInteger updatedSerial = new BigInteger(
+                        "80AABBCCDDEEFF001122334455667788", 16);
+                    if (updatedSerial.equals(expectedSerial)) {
+                        updatedSerial = new BigInteger(
+                            "90AABBCCDDEEFF001122334455667788", 16);
+                    }
+                    reloaded.setSerialNumber(updatedSerial);
+                    assertEquals(updatedSerial, reloaded.getSerial());
+                } finally {
+                    if (reloaded != null) {
+                        reloaded.free();
+                    }
+                    cert.free();
+                }
+            }
+
+            for (BigInteger badSerial : nonPositiveSerials) {
+                WolfSSLCertificate cert = new WolfSSLCertificate();
+                boolean failed = false;
+                try {
+                    cert.setSerialNumber(badSerial);
+                } catch (WolfSSLException e) {
+                    failed = true;
+                } finally {
+                    cert.free();
+                }
+                assertTrue("Expected WolfSSLException for non-positive " +
+                    "serial: " + badSerial, failed);
+            }
+
+            for (BigInteger oversized : oversizedSerials) {
+                WolfSSLCertificate cert = new WolfSSLCertificate();
+                boolean failed = false;
+                try {
+                    cert.setSerialNumber(oversized);
+                } catch (WolfSSLException e) {
+                    failed = true;
+                } finally {
+                    cert.free();
+                }
+                assertTrue("Expected WolfSSLException for oversized serial: " +
+                    oversized.toString(16), failed);
+            }
+
+            /* Direct native validation checks (zero, negative two's-complement,
+             * and > CTC_SERIAL_SIZE) plus extractSerialFromDer() edge cases */
+            verifyNativeSerialValidationAndDerParser();
+        } finally {
+            subjectName.free();
+        }
+    }
+
+    private void verifyNativeSerialValidationAndDerParser() {
+        WolfSSLCertificate cert = null;
+        try {
+            cert = new WolfSSLCertificate();
+            Field ptrField = WolfSSLCertificate.class.getDeclaredField(
+                "x509Ptr");
+            ptrField.setAccessible(true);
+            long x509Ptr = ptrField.getLong(cert);
+
+            Method nativeSet = WolfSSLCertificate.class.getDeclaredMethod(
+                "X509_set_serialNumber", long.class, byte[].class);
+            nativeSet.setAccessible(true);
+
+            byte[] overMax = new byte[21];
+            overMax[0] = 0x01;
+            byte[][] badNativeInputs = new byte[][] {
+                new byte[0],
+                new byte[] { 0x00 },
+                new byte[] { 0x00, 0x00 },
+                new byte[] { (byte)0xFF },
+                new byte[] { (byte)0x80, 0x01 },
+                overMax
+            };
+            for (byte[] bad : badNativeInputs) {
+                int r = (Integer)nativeSet.invoke(null, x509Ptr, bad);
+                assertNotEquals("Native X509_set_serialNumber should reject",
+                    WolfSSL.SSL_SUCCESS, r);
+            }
+
+            Method extract = WolfSSLCertificate.class.getDeclaredMethod(
+                "extractSerialFromDer", byte[].class);
+            extract.setAccessible(true);
+
+            /* Long-form 0x81 length on serialNumber INTEGER (no version tag) */
+            byte[] longFormDer = new byte[] {
+                0x30, 0x07,
+                0x30, 0x05,
+                0x02, (byte)0x81, 0x02, 0x00, (byte)0x80
+            };
+            byte[] extracted = (byte[])extract.invoke(null,
+                (Object)longFormDer);
+            assertArrayEquals(new byte[] { 0x00, (byte)0x80 }, extracted);
+
+            /* Malformed DER inputs must return null cleanly */
+            byte[][] malformed = new byte[][] {
+                null,
+                new byte[0],
+                new byte[] { 0x31, 0x00 },
+                /* Indefinite length 0x80 */
+                new byte[] { 0x30, (byte)0x80, 0x00, 0x00 },
+                /* > 4-byte length 0x85 */
+                new byte[] { 0x30, (byte)0x85, 0, 0, 0, 0, 1 },
+                /* Truncated TBSCertificate */
+                new byte[] { 0x30, 0x04, 0x30, 0x02, 0x02 },
+                /* Serial length > EXTERNAL_SERIAL_SIZE + 1 (34 bytes) */
+                new byte[] {
+                    0x30, 0x26, 0x30, 0x24, 0x02, 0x22,
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+                    11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+                    21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+                    31, 32, 33, 34
+                }
+            };
+            for (byte[] badDer : malformed) {
+                assertNull(extract.invoke(null, (Object)badDer));
+            }
+        } catch (Exception e) {
+            fail("Unexpected reflection error: " + e);
+        } finally {
+            if (cert != null) {
+                cert.free();
+            }
+        }
     }
 
     /* Utility method if needed for testing, print out cert array to file */

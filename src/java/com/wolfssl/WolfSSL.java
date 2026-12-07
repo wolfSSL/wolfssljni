@@ -368,6 +368,9 @@ public class WolfSSL {
      *  EXTERNAL_SERIAL_SIZE in wolfssl/wolfcrypt/asn.h. */
     public static final int EXTERNAL_SERIAL_SIZE = 32;
 
+    /** Maximum DER-encoded X.509 certificate serial number length in bytes */
+    static int CTC_SERIAL_SIZE = 0;
+
     /** TLS record header is: type(1) + version(2) + length(2) */
     public static final int TLS_RECORD_HEADER_LEN = 5;
     /** TLS record header length high byte offset */
@@ -743,7 +746,8 @@ public class WolfSSL {
          * lookup would overwrite WSAGetLastError() before it is read. */
         getErrno();
 
-        /* Populate NID values from native wolfSSL enums */
+        /* Populate native size and NID values from wolfSSL */
+        CTC_SERIAL_SIZE = getCTC_SERIAL_SIZE();
         NID_surname = getNID_surname();
         NID_serialNumber = getNID_serialNumber();
         NID_pkcs9_unstructuredName = getNID_pkcs9_unstructuredName();
@@ -835,6 +839,8 @@ public class WolfSSL {
      * @param ptr native pointer
      */
     public static native void nativeFree(long ptr);
+
+    static native int getCTC_SERIAL_SIZE();
 
     static native int getNID_surname();
     static native int getNID_serialNumber();

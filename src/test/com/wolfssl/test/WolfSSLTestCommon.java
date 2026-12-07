@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import javax.net.ServerSocketFactory;
 
 import com.wolfssl.WolfSSLException;
 
@@ -95,7 +96,7 @@ public class WolfSSLTestCommon {
     }
 
     /**
-     * Create a ServerSocket bound to the given port.
+     * Create a ServerSocket from the given factory.
      *
      * For an ephemeral port (0), SO_REUSEADDR is disabled before binding.
      * On macOS, ephemeral binds also target InetAddress.getLoopbackAddress()
@@ -105,14 +106,15 @@ public class WolfSSLTestCommon {
      * while accept() hangs. Other platforms (Linux, Windows, Android) bind the
      * wildcard address so both IPv4 and IPv6 loopback clients can connect.
      *
+     * @param factory factory to create the socket from
      * @param port port to listen on, 0 for an ephemeral port
      * @return bound ServerSocket
      * @throws IOException on error creating or binding the socket
      */
-    public static ServerSocket createServerSocket(int port)
-        throws IOException {
+    public static ServerSocket createServerSocket(
+        ServerSocketFactory factory, int port) throws IOException {
 
-        ServerSocket ss = new ServerSocket();
+        ServerSocket ss = factory.createServerSocket();
         String os = System.getProperty("os.name");
         if (port == 0) {
             ss.setReuseAddress(false);
@@ -124,5 +126,19 @@ public class WolfSSLTestCommon {
         }
         ss.bind(new InetSocketAddress(port));
         return ss;
+    }
+
+    /**
+     * Create a plain ServerSocket, see
+     * createServerSocket(ServerSocketFactory, int).
+     *
+     * @param port port to listen on, 0 for an ephemeral port
+     * @return bound ServerSocket
+     * @throws IOException on error creating or binding the socket
+     */
+    public static ServerSocket createServerSocket(int port)
+        throws IOException {
+
+        return createServerSocket(ServerSocketFactory.getDefault(), port);
     }
 }

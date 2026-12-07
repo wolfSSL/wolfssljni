@@ -21,6 +21,7 @@
 package com.wolfssl.provider.jsse.test;
 
 import com.wolfssl.WolfSSL;
+import com.wolfssl.WolfSSLCertificate;
 import com.wolfssl.WolfSSLException;
 import com.wolfssl.WolfSSLCertManager;
 import com.wolfssl.provider.jsse.WolfSSLProvider;
@@ -2242,8 +2243,66 @@ public class WolfSSLTrustX509Test {
         }
     }
 
+    /* Check if native wolfSSL allows partial-label wildcards (ex:
+     * "f*.example.com" matching "foo.example.com") with flags == 0.
+     * wolfSSL >= PR #12119 (RFC 9525) rejects partial wildcards by default
+     * unless compiled with WOLFSSL_ALLOW_PARTIAL_WILDCARDS. */
+    private boolean nativeAllowsPartialWildcards(KeyStore partialStore)
+        throws Exception {
+
+        int ret = 0;
+        String alias = partialStore.aliases().nextElement();
+        X509Certificate cert =
+            (X509Certificate)partialStore.getCertificate(alias);
+        WolfSSLCertificate wCert = new WolfSSLCertificate(cert.getEncoded());
+        try {
+            ret = wCert.checkHost("foo.example.com", 0);
+            if (ret == WolfSSL.SSL_SUCCESS) {
+                return true;
+            }
+            return false;
+        } finally {
+            wCert.free();
+        }
+    }
+
+    /* Detect whether native wolfSSL's WOLFSSL_LEFT_MOST_WILDCARD_ONLY flag
+     * currently differentiates non-FQDN case ("LOCALHOST" vs SAN "localhost")
+     * from flags == 0. Used only to verify that wolfJSSE propagates the flag
+     * on RFC 9525 builds where partial wildcards are rejected for both. */
+    private boolean nativeLdapsFlagRejectsNonFqdnCase(KeyStore nonFqdnStore)
+        throws Exception {
+
+        int httpsRet;
+        int ldapsRet;
+
+        String alias = nonFqdnStore.aliases().nextElement();
+        X509Certificate cert =
+            (X509Certificate)nonFqdnStore.getCertificate(alias);
+        WolfSSLCertificate wCert = new WolfSSLCertificate(cert.getEncoded());
+        try {
+            httpsRet = wCert.checkHost("LOCALHOST", 0);
+            ldapsRet = wCert.checkHost("LOCALHOST",
+                WolfSSL.WOLFSSL_LEFT_MOST_WILDCARD_ONLY);
+
+            if ((httpsRet == WolfSSL.SSL_SUCCESS) &&
+                (ldapsRet != WolfSSL.SSL_SUCCESS)) {
+                return true;
+            }
+
+            return false;
+
+        } finally {
+            wCert.free();
+        }
+    }
+
     /* A basic X509TrustManager leaves hostname checks to wolfJSSE. LDAPS must
-     * reject a partial left-most wildcard that HTTPS accepts. */
+     * pass WOLFSSL_LEFT_MOST_WILDCARD_ONLY (rejecting partial left-most
+     * wildcards while accepting full left-most wildcards). On RFC 9525 wolfSSL
+     * builds where HTTPS also rejects partial wildcards, probe native flag
+     * propagation via non-FQDN case behavior if native wolfSSL differentiates
+     * the flag that way. */
     @Test
     public void testBasicX509TrustManagerLDAPSLeftMostWildcardOnly()
         throws Exception {
@@ -2252,9 +2311,30 @@ public class WolfSSLTrustX509Test {
             "invalidname.com", "f*.example.com", true);
         KeyStore full = tf.generateSelfSignedCertJKS(
             "invalidname.com", "*.example.com", true);
+        KeyStore nonFqdn = tf.generateSelfSignedCertJKS(
+            "invalidname.com", "localhost", true);
 
         /* Distinct ports so no connection resumes an earlier session */
-        assertEquals(0, connectWithBasicTrustManager(partial, "HTTPS", 11111));
+        if (nativeAllowsPartialWildcards(partial)) {
+            assertEquals(0,
+                connectWithBasicTrustManager(partial, "HTTPS", 11111));
+        } else {
+            assertNotEquals(0,
+                connectWithBasicTrustManager(partial, "HTTPS", 11111));
+            assertEquals(0,
+                connectWithBasicTrustManager(full, "HTTPS", 11114));
+            /* Probe that wolfJSSE sets WOLFSSL_LEFT_MOST_WILDCARD_ONLY for
+             * LDAPS (and not HTTPS) when native wolfSSL's flag rejects
+             * non-FQDN case mismatches */
+            if (nativeLdapsFlagRejectsNonFqdnCase(nonFqdn)) {
+                assertEquals(0, connectWithBasicTrustManager(
+                    nonFqdn, "HTTPS", "LOCALHOST", 11115));
+                assertNotEquals(0, connectWithBasicTrustManager(
+                    nonFqdn, "LDAPS", "LOCALHOST", 11116));
+                assertEquals(0, connectWithBasicTrustManager(
+                    nonFqdn, "LDAPS", "localhost", 11117));
+            }
+        }
         assertNotEquals(0,
             connectWithBasicTrustManager(partial, "LDAPS", 11112));
         assertEquals(0, connectWithBasicTrustManager(full, "LDAPS", 11113));
@@ -2264,6 +2344,14 @@ public class WolfSSLTrustX509Test {
      * only X509TrustManager. */
     private int connectWithBasicTrustManager(KeyStore srvCertStore,
         String endpointIdAlgo, int port) throws Exception {
+        return connectWithBasicTrustManager(
+            srvCertStore, endpointIdAlgo, "foo.example.com", port);
+    }
+
+    /* Connect to peerHost with a client TrustManager that implements
+     * only X509TrustManager. */
+    private int connectWithBasicTrustManager(KeyStore srvCertStore,
+        String endpointIdAlgo, String peerHost, int port) throws Exception {
 
         final X509TrustManager realTm = (X509TrustManager)tf.createTrustManager(
             "SunX509", srvCertStore, provider)[0];
@@ -2291,7 +2379,7 @@ public class WolfSSLTrustX509Test {
         SSLContext cliCtx = tf.createSSLContext("TLS", provider, basicTm, null);
 
         SSLEngine server = srvCtx.createSSLEngine();
-        SSLEngine client = cliCtx.createSSLEngine("foo.example.com", port);
+        SSLEngine client = cliCtx.createSSLEngine(peerHost, port);
         server.setUseClientMode(false);
         client.setUseClientMode(true);
 
@@ -2356,8 +2444,10 @@ public class WolfSSLTrustX509Test {
     }
 
     /* Lower case "ldaps" must select LDAPS rules, not HTTPS ones. LDAPS
-     * ignores SNI and only allows a full left-most wildcard label. Each
-     * HTTPS success shows the LDAPS failure comes from those rules. */
+     * ignores SNI and sets WOLFSSL_LEFT_MOST_WILDCARD_ONLY. Under RFC 9525
+     * wolfSSL builds where HTTPS also rejects partial wildcards, SNI separates
+     * HTTPS from LDAPS on SSLSocket/SSLEngine, and non-FQDN case-sensitivity
+     * separates them on the Basic X509TrustManager path. */
     @Test
     public void testEndpointIdAlgorithmLowerCaseLDAPSRules()
         throws Exception {
@@ -2366,6 +2456,9 @@ public class WolfSSLTrustX509Test {
             "invalidname.com", "example.com", true);
         KeyStore partial = tf.generateSelfSignedCertJKS(
             "invalidname.com", "f*.example.com", true);
+        KeyStore nonFqdn = tf.generateSelfSignedCertJKS(
+            "invalidname.com", "localhost", true);
+        boolean allowPartial = nativeAllowsPartialWildcards(partial);
 
         /* SSLSocket, SNI matches cert but peer host "localhost" does not */
         assertNull(connectSSLSocketEndpointAlgo(
@@ -2373,14 +2466,42 @@ public class WolfSSLTrustX509Test {
         assertNotNull(connectSSLSocketEndpointAlgo(
             sniCert, "ldaps", "example.com"));
 
+        /* SSLEngine, SNI matches cert but peer host does not */
+        assertEquals(0, connectSSLEngineEndpointAlgo(sniCert,
+            "https", "foo.example.com", "example.com", 11138));
+        assertNotEquals(0, connectSSLEngineEndpointAlgo(sniCert,
+            "ldaps", "foo.example.com", "example.com", 11139));
+
         /* SSLEngine, partial wildcard against foo.example.com */
-        assertEquals(0, connectSSLEngineEndpointAlgo(partial,
-            "https", "foo.example.com", null, 11140));
+        if (allowPartial) {
+            assertEquals(0, connectSSLEngineEndpointAlgo(partial,
+                "https", "foo.example.com", null, 11140));
+        } else {
+            assertNotEquals(0, connectSSLEngineEndpointAlgo(partial,
+                "https", "foo.example.com", null, 11140));
+        }
         assertNotEquals(0, connectSSLEngineEndpointAlgo(partial,
             "ldaps", "foo.example.com", null, 11141));
 
-        /* Basic X509TrustManager, partial wildcard against foo.example.com */
-        assertEquals(0, connectWithBasicTrustManager(partial, "https", 11142));
+        /* Basic X509TrustManager */
+        if (allowPartial) {
+            assertEquals(0,
+                connectWithBasicTrustManager(partial, "https", 11142));
+        } else {
+            assertNotEquals(0,
+                connectWithBasicTrustManager(partial, "https", 11142));
+            /* Probe that lowercase "ldaps" propagates
+             * WOLFSSL_LEFT_MOST_WILDCARD_ONLY (and "https" does not) when
+             * native wolfSSL differentiates non-FQDN case under that flag */
+            if (nativeLdapsFlagRejectsNonFqdnCase(nonFqdn)) {
+                assertEquals(0, connectWithBasicTrustManager(
+                    nonFqdn, "https", "LOCALHOST", 11144));
+                assertNotEquals(0, connectWithBasicTrustManager(
+                    nonFqdn, "ldaps", "LOCALHOST", 11145));
+                assertEquals(0, connectWithBasicTrustManager(
+                    nonFqdn, "ldaps", "localhost", 11146));
+            }
+        }
         assertNotEquals(0,
             connectWithBasicTrustManager(partial, "ldaps", 11143));
     }

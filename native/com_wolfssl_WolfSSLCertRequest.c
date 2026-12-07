@@ -795,7 +795,7 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLCertRequest_X509_1add_1ext_1via_1
             ret = WOLFSSL_FAILURE;
         }
         else {
-            obj->pathlen->length = pathLen;
+            ret = NativeX509SetPathLen(obj->pathlen, (int)pathLen);
         }
     }
 

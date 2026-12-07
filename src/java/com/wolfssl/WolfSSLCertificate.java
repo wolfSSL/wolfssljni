@@ -74,6 +74,9 @@ public class WolfSSLCertificate implements Serializable {
     /** Extended Key Usage set by addExtension(), read from XKU flags */
     private boolean extKeyUsageAdded = false;
 
+    /** Serial number modified via setSerialNumber() since DER was generated */
+    private boolean serialNumberSet = false;
+
     /** Cache Extended Key Usage OIDs once retrieved, empty if not present */
     private String[] extKeyUsage = null;
 
@@ -88,7 +91,7 @@ public class WolfSSLCertificate implements Serializable {
     private static final int EVP_PKEY_RSA = 16;
     private static final int EVP_PKEY_EC  = 18;
 
-    static native byte[] X509_get_der(long x509);
+    static native byte[] X509_get_der(long x509) throws WolfSSLJNIException;
     static native byte[] X509_get_pem(long x509);
     static native byte[] X509_get_tbs(long x509);
     static native void X509_free(long x509);
@@ -726,9 +729,13 @@ public class WolfSSLCertificate implements Serializable {
 
     /**
      * Sets the serial number for this WolfSSLCertificate, used when
-     * generating X509v3 certificates.
+     * generating X509v3 certificates. Per RFC 5280 Section 4.1.2.2, the
+     * serial number must be a positive integer of at most 20 octets when
+     * DER-encoded (including any leading 0x00 sign octet). Requires native
+     * wolfSSL compiled with OPENSSL_EXTRA.
      *
-     * @param serial BigInteger holding serial number for generated cert
+     * @param serial BigInteger holding positive serial number (at most 20
+     *               DER-encoded octets) for generated cert
      *
      * @throws IllegalStateException if WolfSSLCertificate has been freed.
      * @throws WolfSSLException if invalid arguments or native JNI error occurs.
@@ -750,18 +757,35 @@ public class WolfSSLCertificate implements Serializable {
         if (serial == null) {
             throw new WolfSSLException("Input BigInteger is null");
         }
+        if (serial.signum() <= 0) {
+            throw new WolfSSLException("Serial number must be positive");
+        }
 
         serialBytes = serial.toByteArray();
         if (serialBytes == null || serialBytes.length == 0) {
             throw new WolfSSLException(
                 "BigInteger.toByteArray() is null or 0 length");
         }
+        if (WolfSSL.CTC_SERIAL_SIZE > 0 &&
+            serialBytes.length > WolfSSL.CTC_SERIAL_SIZE) {
+            throw new WolfSSLException(
+                "Serial number exceeds maximum length of " +
+                WolfSSL.CTC_SERIAL_SIZE + " octets");
+        }
 
         synchronized (x509Lock) {
             ret = X509_set_serialNumber(this.x509Ptr, serialBytes);
+            if (ret == WolfSSL.SSL_SUCCESS) {
+                this.serialNumberSet = true;
+            }
         }
 
-        if (ret != WolfSSL.SSL_SUCCESS) {
+        if (ret == WolfSSL.NOT_COMPILED_IN) {
+            throw new WolfSSLException(
+                "setSerialNumber NOT_COMPILED_IN, requires wolfSSL " +
+                "built with OPENSSL_EXTRA (ret: " + ret + ")");
+        }
+        else if (ret != WolfSSL.SSL_SUCCESS) {
             throw new WolfSSLException(
                 "Error setting serial number into native WOLFSSL_X509 " +
                 "(ret: " + ret + ")");
@@ -1450,6 +1474,9 @@ public class WolfSSLCertificate implements Serializable {
 
         synchronized (x509Lock) {
             ret = X509_sign(this.x509Ptr, evpKeyType, key, format, digestAlg);
+            if (ret == WolfSSL.SSL_SUCCESS) {
+                this.serialNumberSet = false;
+            }
         }
 
         if (ret != WolfSSL.SSL_SUCCESS) {
@@ -1513,6 +1540,9 @@ public class WolfSSLCertificate implements Serializable {
             synchronized (x509Lock) {
                 ret = X509_sign(this.x509Ptr, evpKeyType, encodedKey,
                     WolfSSL.SSL_FILETYPE_ASN1, digestAlg);
+                if (ret == WolfSSL.SSL_SUCCESS) {
+                    this.serialNumberSet = false;
+                }
             }
         } finally {
             Arrays.fill(encodedKey, (byte)0);
@@ -1584,7 +1614,13 @@ public class WolfSSLCertificate implements Serializable {
     }
 
     /**
-     * Get X.509 serial number as BigInteger
+     * Get X.509 serial number as BigInteger.
+     *
+     * When the certificate DER is available and matches the native serial
+     * bytes, the serial is decoded as the signed two's-complement DER INTEGER,
+     * matching java.security.cert.X509Certificate.getSerialNumber() for both
+     * high-bit positive serials and non-conforming negative serials. Otherwise
+     * it is decoded as a positive unsigned magnitude.
      *
      * @return serial number as BigInteger, or null if not available
      *
@@ -1593,6 +1629,7 @@ public class WolfSSLCertificate implements Serializable {
     public BigInteger getSerial() throws IllegalStateException {
 
         byte[] out = new byte[WolfSSL.EXTERNAL_SERIAL_SIZE];
+        byte[] der = null;
         int sz;
 
         confirmObjectIsActive();
@@ -1602,14 +1639,169 @@ public class WolfSSLCertificate implements Serializable {
                 WolfSSLDebug.INFO, this.x509Ptr, () -> "entering getSerial()");
 
             sz = X509_get_serial_number(this.x509Ptr, out);
+            /* Only fetch DER when the top bit is set and serial has not been
+             * overwritten since DER generation, since only parsed high-bit
+             * serials can be ambiguous between positive (00 80..) and
+             * non-conforming negative (80..). */
+            if (sz > 0 && !this.serialNumberSet && (out[0] & 0x80) != 0) {
+                try {
+                    der = X509_get_der(this.x509Ptr);
+                } catch (WolfSSLJNIException e) {
+                    /* Fall back to raw serial bytes if native DER copy fails */
+                    der = null;
+                }
+            }
         }
         if (sz <= 0) {
             return null;
         }
-        else {
-            byte[] serial = Arrays.copyOf(out, sz);
-            return new BigInteger(serial);
+
+        byte[] raw = Arrays.copyOf(out, sz);
+        /* wolfSSL_X509_get_serial_number() strips any leading 0x00 sign-pad
+         * octet from the ASN.1 INTEGER, losing the distinction between a
+         * high-bit positive serial and a non-conforming negative serial.
+         * When DER is available and matches the current serial bytes, decode
+         * the untouched two's-complement INTEGER octets directly to match
+         * java.security.cert.X509Certificate. */
+        if (der != null) {
+            byte[] derSerial = extractSerialFromDer(der);
+            if (derSerial != null && serialBytesMatch(derSerial, raw)) {
+                return new BigInteger(derSerial);
+            }
         }
+
+        /* Fallback when no matching DER is available (ex: after
+         * setSerialNumber() before signCert()). setSerialNumber() enforces
+         * positive serials, so decode as unsigned positive magnitude. */
+        return new BigInteger(1, raw);
+    }
+
+    /**
+     * Read an ASN.1 DER definite length at pos[0] within limit, advancing
+     * pos[0] to the first content byte. Returns -1 on malformed input or
+     * if the content extends past limit.
+     */
+    private static int readDerLength(byte[] der, int[] pos, int limit) {
+
+        int first, len, numBytes;
+
+        if (pos[0] >= limit) {
+            return -1;
+        }
+
+        first = der[pos[0]++] & 0xFF;
+        if (first < 0x80) {
+            len = first;
+        }
+        else {
+            numBytes = first & 0x7F;
+            if (numBytes == 0 || numBytes > 4 ||
+                numBytes > limit - pos[0]) {
+                return -1;
+            }
+            len = 0;
+            for (int i = 0; i < numBytes; i++) {
+                len = (len << 8) | (der[pos[0]++] & 0xFF);
+            }
+            if (len < 0) {
+                return -1;
+            }
+        }
+        if (len > limit - pos[0]) {
+            return -1;
+        }
+        return len;
+    }
+
+    /**
+     * Extract the raw two's-complement ASN.1 INTEGER content octets of
+     * TBSCertificate.serialNumber from a DER-encoded X.509 Certificate.
+     * Returns null if der is not a valid X.509 Certificate structure.
+     */
+    private static byte[] extractSerialFromDer(byte[] der) {
+
+        int certLen, certEnd, tbsLen, tbsEnd, verLen, serLen;
+        int[] pos = new int[] { 0 };
+
+        if (der == null || der.length == 0) {
+            return null;
+        }
+
+        /* Certificate ::= SEQUENCE */
+        if ((der[pos[0]] & 0xFF) != 0x30) {
+            return null;
+        }
+        pos[0]++;
+        certLen = readDerLength(der, pos, der.length);
+        if (certLen < 0) {
+            return null;
+        }
+        certEnd = pos[0] + certLen;
+
+        /* TBSCertificate ::= SEQUENCE */
+        if (pos[0] >= certEnd || (der[pos[0]] & 0xFF) != 0x30) {
+            return null;
+        }
+        pos[0]++;
+        tbsLen = readDerLength(der, pos, certEnd);
+        if (tbsLen < 0) {
+            return null;
+        }
+        tbsEnd = pos[0] + tbsLen;
+
+        /* Optional version [0] EXPLICIT Version DEFAULT v1 */
+        if (pos[0] < tbsEnd && (der[pos[0]] & 0xFF) == 0xA0) {
+            pos[0]++;
+            verLen = readDerLength(der, pos, tbsEnd);
+            if (verLen < 0) {
+                return null;
+            }
+            pos[0] += verLen;
+        }
+
+        /* serialNumber CertificateSerialNumber ::= INTEGER (0x02) */
+        if (pos[0] >= tbsEnd || (der[pos[0]] & 0xFF) != 0x02) {
+            return null;
+        }
+        pos[0]++;
+        serLen = readDerLength(der, pos, tbsEnd);
+        if (serLen <= 0 || serLen > WolfSSL.EXTERNAL_SERIAL_SIZE + 1) {
+            return null;
+        }
+
+        return Arrays.copyOfRange(der, pos[0], pos[0] + serLen);
+    }
+
+    /**
+     * Compare two serial byte arrays ignoring leading 0x00 sign-pad octets
+     * (keeping at least one byte for zero).
+     */
+    private static boolean serialBytesMatch(byte[] a, byte[] b) {
+
+        int aOff = 0;
+        int bOff = 0;
+
+        while ((a.length - aOff) > 1 && a[aOff] == 0) {
+            aOff++;
+        }
+
+        while ((b.length - bOff) > 1 && b[bOff] == 0) {
+            bOff++;
+        }
+
+        int aLen = a.length - aOff;
+        int bLen = b.length - bOff;
+        if (aLen != bLen) {
+            return false;
+        }
+
+        for (int i = 0; i < aLen; i++) {
+            if (a[aOff + i] != b[bOff + i]) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

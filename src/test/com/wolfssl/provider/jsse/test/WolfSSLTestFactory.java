@@ -29,8 +29,6 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.InetAddress;
-import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -68,6 +66,7 @@ import com.wolfssl.WolfSSLCertificate;
 import com.wolfssl.WolfSSLX509Name;
 import com.wolfssl.WolfSSLException;
 import com.wolfssl.WolfSSLJNIException;
+import com.wolfssl.test.WolfSSLTestCommon;
 
 /**
  * Used to create common classes among test cases
@@ -1312,15 +1311,8 @@ class WolfSSLTestFactory {
     }
 
     /**
-     * Create a ServerSocket from the given factory.
-     *
-     * For an ephemeral port (0), SO_REUSEADDR is disabled before binding.
-     * On macOS, ephemeral binds also target InetAddress.getLoopbackAddress()
-     * because XNU's dual-stack wildcard (::) ephemeral port allocator can
-     * still hand out a port already bound on 127.0.0.1 by another local
-     * process, causing client connects to 127.0.0.1 to reach the other process
-     * while accept() hangs. Other platforms (Linux, Windows, Android) bind the
-     * wildcard address so both IPv4 and IPv6 loopback clients can connect.
+     * Create a ServerSocket from the given factory. Delegates to
+     * WolfSSLTestCommon.createServerSocket(ServerSocketFactory, int).
      *
      * @param factory factory to create the socket from
      * @param port port to listen on, 0 for an ephemeral port
@@ -1330,18 +1322,7 @@ class WolfSSLTestFactory {
     protected static ServerSocket createServerSocket(
         ServerSocketFactory factory, int port) throws IOException {
 
-        ServerSocket ss = factory.createServerSocket();
-        String os = System.getProperty("os.name");
-        if (port == 0) {
-            ss.setReuseAddress(false);
-            if ((os != null) && os.startsWith("Mac")) {
-                ss.bind(new InetSocketAddress(
-                    InetAddress.getLoopbackAddress(), port));
-                return ss;
-            }
-        }
-        ss.bind(new InetSocketAddress(port));
-        return ss;
+        return WolfSSLTestCommon.createServerSocket(factory, port);
     }
 
     /**
