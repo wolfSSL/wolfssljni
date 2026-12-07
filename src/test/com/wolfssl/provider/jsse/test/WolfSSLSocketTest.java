@@ -3105,7 +3105,7 @@ public class WolfSSLSocketTest {
          * hashCode() while differing as Strings. Both resolve to loopback via
          * getByAddress() so the TCP connection reaches the local test server,
          * while the hostname label used for the cache key stays distinct. */
-        byte[] loopback = new byte[]{127, 0, 0, 1};
+        byte[] loopback = InetAddress.getLoopbackAddress().getAddress();
         InetAddress hostAa =
             InetAddress.getByAddress("Aa.corp.internal", loopback);
         InetAddress hostBb =
@@ -3246,7 +3246,7 @@ public class WolfSSLSocketTest {
 
         /* Named host, so the session is cached by host:port */
         InetAddress host = InetAddress.getByAddress("closed.corp.internal",
-            new byte[]{127, 0, 0, 1});
+            InetAddress.getLoopbackAddress().getAddress());
 
         /* Enable client session cache */
         String originalProp = Security.getProperty(
@@ -4546,6 +4546,7 @@ public class WolfSSLSocketTest {
         int completed = 0;
         Throwable lastSetupExc = null;
         String protocol = null;
+        final InetAddress loopback = InetAddress.getLoopbackAddress();
         final int maxIterations = 300;
         final long budgetMs = 5000;
 
@@ -4596,14 +4597,15 @@ public class WolfSSLSocketTest {
 
                 try {
                     ss = WolfSSLTestFactory.createServerSocket(ctx, 0);
+                    ss.setSoTimeout(10000);
 
                     /* autoClose false keeps underlying Socket open across
                      * SSLSocket.close() */
                     plain = new Socket();
-                    plain.connect(new InetSocketAddress("127.0.0.1",
+                    plain.connect(new InetSocketAddress(loopback,
                         ss.getLocalPort()));
                     cs = (SSLSocket)ctx.getSocketFactory()
-                        .createSocket(plain, "127.0.0.1",
+                        .createSocket(plain, loopback.getHostAddress(),
                             ss.getLocalPort(), false);
                     server = (SSLSocket)ss.accept();
 
@@ -4723,6 +4725,7 @@ public class WolfSSLSocketTest {
         int completed = 0;
         Throwable lastSetupExc = null;
         String protocol = null;
+        final InetAddress loopback = InetAddress.getLoopbackAddress();
         final int maxIterations = 500;
         final long budgetMs = 5000;
 
@@ -4776,14 +4779,15 @@ public class WolfSSLSocketTest {
 
                 try {
                     ss = WolfSSLTestFactory.createServerSocket(ctx, 0);
+                    ss.setSoTimeout(10000);
 
                     /* autoClose false keeps underlying Socket open across
                      * SSLSocket.close() */
                     plain = new Socket();
-                    plain.connect(new InetSocketAddress("127.0.0.1",
+                    plain.connect(new InetSocketAddress(loopback,
                         ss.getLocalPort()));
                     cs = (SSLSocket)ctx.getSocketFactory()
-                        .createSocket(plain, "127.0.0.1",
+                        .createSocket(plain, loopback.getHostAddress(),
                             ss.getLocalPort(), false);
                     server = (SSLSocket)ss.accept();
 
@@ -4914,6 +4918,7 @@ public class WolfSSLSocketTest {
 
         final int iterations = 200;
         final int warmupIterations = 10;
+        final InetAddress loopback = InetAddress.getLoopbackAddress();
         long baseline = -1;
         /* Retain closed sockets so finalize() cannot free a leaked pipe and
          * mask a reverted build. */
@@ -4930,11 +4935,12 @@ public class WolfSSLSocketTest {
 
                 try {
                     ss = WolfSSLTestFactory.createServerSocket(ctx, 0);
+                    ss.setSoTimeout(10000);
                     plain = new Socket();
-                    plain.connect(new InetSocketAddress("127.0.0.1",
+                    plain.connect(new InetSocketAddress(loopback,
                         ss.getLocalPort()));
                     cs = (SSLSocket)ctx.getSocketFactory()
-                        .createSocket(plain, "127.0.0.1",
+                        .createSocket(plain, loopback.getHostAddress(),
                             ss.getLocalPort(), false);
                     server = (SSLSocket)ss.accept();
 
@@ -5058,6 +5064,7 @@ public class WolfSSLSocketTest {
 
         final int iterations = 200;
         final int warmupIterations = 10;
+        final InetAddress loopback = InetAddress.getLoopbackAddress();
         long baseline = -1;
         /* Retain closed sockets so finalize() cannot free a leaked pipe and
          * mask a reverted build. */
@@ -5090,10 +5097,11 @@ public class WolfSSLSocketTest {
                 acceptor.start();
 
                 plain = new Socket();
-                plain.connect(new InetSocketAddress("127.0.0.1",
+                plain.connect(new InetSocketAddress(loopback,
                     ss.getLocalPort()));
                 cs = (SSLSocket)ctx.getSocketFactory()
-                    .createSocket(plain, "127.0.0.1", ss.getLocalPort(), false);
+                    .createSocket(plain, loopback.getHostAddress(),
+                        ss.getLocalPort(), false);
                 cs.setSoTimeout(10000);
 
                 /* Create the streams, then drive the handshake to failure. */
@@ -5150,6 +5158,7 @@ public class WolfSSLSocketTest {
 
         final int iterations = 200;
         final int warmupIterations = 10;
+        final InetAddress loopback = InetAddress.getLoopbackAddress();
         long baseline = -1;
         /* Retain closed sockets so finalize() cannot free a leaked pipe and
          * mask a reverted build. */
@@ -5165,14 +5174,14 @@ public class WolfSSLSocketTest {
             try {
                 ss = WolfSSLTestFactory.createServerSocket(0);
                 plain = new Socket();
-                plain.connect(new InetSocketAddress("127.0.0.1",
+                plain.connect(new InetSocketAddress(loopback,
                     ss.getLocalPort()));
 
                 /* autoClose=false so SSLSocket.close() does not close the
                  * transport. Close it first so close() takes the
                  * already-closed-transport branch. */
                 cs = (SSLSocket)ctx.getSocketFactory().createSocket(
-                    plain, "127.0.0.1", ss.getLocalPort(), false);
+                    plain, loopback.getHostAddress(), ss.getLocalPort(), false);
                 plain.close();
                 cs.close();
             }
@@ -5220,6 +5229,7 @@ public class WolfSSLSocketTest {
 
         final int iterations = 200;
         final int warmupIterations = 10;
+        final InetAddress loopback = InetAddress.getLoopbackAddress();
         long baseline = -1;
         /* Retain closed sockets so finalize() cannot free a leaked pipe and
          * mask a reverted build. */
@@ -5237,11 +5247,12 @@ public class WolfSSLSocketTest {
 
                 try {
                     ss = WolfSSLTestFactory.createServerSocket(ctx, 0);
+                    ss.setSoTimeout(10000);
                     plain = new Socket();
-                    plain.connect(new InetSocketAddress("127.0.0.1",
+                    plain.connect(new InetSocketAddress(loopback,
                         ss.getLocalPort()));
                     cs = (SSLSocket)ctx.getSocketFactory()
-                        .createSocket(plain, "127.0.0.1",
+                        .createSocket(plain, loopback.getHostAddress(),
                             ss.getLocalPort(), false);
                     server = (SSLSocket)ss.accept();
 
@@ -5385,6 +5396,7 @@ public class WolfSSLSocketTest {
     private void checkCloseReportsFreeFailure(Throwable failure)
         throws Exception {
 
+        final InetAddress loopback = InetAddress.getLoopbackAddress();
         ServerSocket ss = null;
         Socket plain = null;
         SSLSocket cs = null;
@@ -5395,12 +5407,12 @@ public class WolfSSLSocketTest {
         try {
             ss = WolfSSLTestFactory.createServerSocket(0);
             plain = new Socket();
-            plain.connect(new InetSocketAddress("127.0.0.1",
+            plain.connect(new InetSocketAddress(loopback,
                 ss.getLocalPort()));
 
             /* autoClose true, so close() owns the underlying Socket */
             cs = (SSLSocket)this.ctx.getSocketFactory().createSocket(
-                plain, "127.0.0.1", ss.getLocalPort(), true);
+                plain, loopback.getHostAddress(), ss.getLocalPort(), true);
 
             jniCtx = new WolfSSLContext(WolfSSL.SSLv23_ClientMethod());
             failSsl = new FreeFailSession(jniCtx, failure);

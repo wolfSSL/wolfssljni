@@ -23,6 +23,7 @@ package com.wolfssl.test;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 
@@ -94,13 +95,15 @@ public class WolfSSLTestCommon {
     }
 
     /**
-     * Create a ServerSocket listening on all interfaces.
+     * Create a ServerSocket bound to the given port.
      *
      * For an ephemeral port (0), SO_REUSEADDR is disabled before binding.
-     * With it enabled, the Java default on non-Windows platforms, macOS can
-     * assign a port another process has bound on a specific address such as
-     * 127.0.0.1, so connections to that address reach the other process
-     * instead of this listener.
+     * On macOS, ephemeral binds also target InetAddress.getLoopbackAddress()
+     * because XNU's dual-stack wildcard (::) ephemeral port allocator can
+     * still hand out a port already bound on 127.0.0.1 by another local
+     * process, causing client connects to 127.0.0.1 to reach the other process
+     * while accept() hangs. Other platforms (Linux, Windows, Android) bind the
+     * wildcard address so both IPv4 and IPv6 loopback clients can connect.
      *
      * @param port port to listen on, 0 for an ephemeral port
      * @return bound ServerSocket
@@ -110,8 +113,14 @@ public class WolfSSLTestCommon {
         throws IOException {
 
         ServerSocket ss = new ServerSocket();
+        String os = System.getProperty("os.name");
         if (port == 0) {
             ss.setReuseAddress(false);
+            if ((os != null) && os.startsWith("Mac")) {
+                ss.bind(new InetSocketAddress(
+                    InetAddress.getLoopbackAddress(), port));
+                return ss;
+            }
         }
         ss.bind(new InetSocketAddress(port));
         return ss;
