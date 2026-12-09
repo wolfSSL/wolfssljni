@@ -1515,6 +1515,14 @@ public class WolfSSLCertificateTest {
         return -1;
     }
 
+    /* otherName SAN tests need native wolfSSL 5.7.4 or later. Value bytes
+     * need wolfSSL_i2d_ASN1_TYPE(), added in 5.7.4, and older versions do
+     * not return the UPN otherName entries in these test certs, even when
+     * built with WOLFSSL_SEP and WOLFSSL_FPKI. */
+    private static boolean otherNameSanSupported() {
+        return WolfSSL.getLibVersionHex() >= 0x05007004;
+    }
+
     /* True if sans holds a dNSName entry whose value equals value. */
     private static boolean hasDnsSan(Collection<List<?>> sans, String value) {
         if (sans == null) {
@@ -3288,7 +3296,7 @@ public class WolfSSLCertificateTest {
         String upnCertPath = sanTestUpnCert;
         File upnCertFile = new File(upnCertPath);
 
-        if (!upnCertFile.exists()) {
+        if (!upnCertFile.exists() || !otherNameSanSupported()) {
             return;
         }
 
@@ -3414,7 +3422,7 @@ public class WolfSSLCertificateTest {
         String certPath = sanTestUpnCert;
         File certFile = new File(certPath);
 
-        if (!certFile.exists()) {
+        if (!certFile.exists() || !otherNameSanSupported()) {
             return;
         }
 
@@ -3453,7 +3461,7 @@ public class WolfSSLCertificateTest {
         String certPath = sanTestUpnCert;
         File certFile = new File(certPath);
 
-        if (!certFile.exists()) {
+        if (!certFile.exists() || !otherNameSanSupported()) {
             return;
         }
 
@@ -3499,7 +3507,7 @@ public class WolfSSLCertificateTest {
         String certPath = sanTestUpnCert;
         File certFile = new File(certPath);
 
-        if (!certFile.exists()) {
+        if (!certFile.exists() || !otherNameSanSupported()) {
             return;
         }
 
@@ -3604,7 +3612,9 @@ public class WolfSSLCertificateTest {
             }
 
             /* Verify we found the expected types in all-types cert */
-            assertTrue("Should find otherName", foundOtherName);
+            if (otherNameSanSupported()) {
+                assertTrue("Should find otherName", foundOtherName);
+            }
             assertTrue("Should find email", foundEmail);
             assertTrue("Should find DNS", foundDNS);
             assertTrue("Should find URI", foundURI);
@@ -4152,7 +4162,7 @@ public class WolfSSLCertificateTest {
 
         String certPath = sanTestUpnCert;
         File certFile = new File(certPath);
-        if (!certFile.exists()) {
+        if (!certFile.exists() || !otherNameSanSupported()) {
             return;
         }
 
@@ -4377,7 +4387,9 @@ public class WolfSSLCertificateTest {
         }
 
         /* Verify all expected types found */
-        assertTrue("Did not find otherName SAN", foundOtherName);
+        if (otherNameSanSupported()) {
+            assertTrue("Did not find otherName SAN", foundOtherName);
+        }
         assertTrue("Did not find rfc822Name (email) SAN", foundEmail);
         assertTrue("Did not find dNSName SAN", foundDNS);
         assertTrue("Did not find directoryName SAN", foundDirName);
@@ -4386,7 +4398,10 @@ public class WolfSSLCertificateTest {
         assertTrue("Did not find IPv6 SAN", foundIPv6);
 
         /* Verify specific values */
-        assertTrue("Did not find UPN 'allsantypes@wolfssl.com'", foundUPN);
+        if (otherNameSanSupported()) {
+            assertTrue("Did not find UPN 'allsantypes@wolfssl.com'",
+                foundUPN);
+        }
         assertTrue("Did not find DNS 'localhost'", foundLocalhost);
         assertTrue("Did not find URI 'https://www.wolfssl.com'",
             foundWolfSSLUri);
