@@ -43,15 +43,13 @@ import com.wolfssl.provider.jsse.WolfSSLProvider;
  * Test using both WolfCryptProvider (wolfJCE) and WolfSSLProvider
  * (wolfJSSE) together with wolfCrypt FIPS / FIPS Ready.
  *
- * This test verifies that the "wolfjsse.skipFIPSCAST" Security property works
- * correctly to prevent duplicate FIPS CAST execution when both providers are
- * used together. The recommended workflow is:
+ * This test verifies that wolfJSSE does not run FIPS CASTs again that wolfJCE
+ * has already run, when both providers are used together. The recommended
+ * workflow is:
  *
  *   1. Run FIPS CASTs once via wolfJCE Fips.runAllCast_fips()
- *   2. Set Security property wolfjsse.skipFIPSCAST=true via
- *      Security.setProperty() or in java.security config file
- *   3. Register both WolfCryptProvider and WolfSSLProvider
- *   4. Use both providers for crypto operations
+ *   2. Register both WolfCryptProvider and WolfSSLProvider
+ *   3. Use both providers for crypto operations
  */
 public class DualProviderFIPSTest {
 
@@ -245,13 +243,6 @@ public class DualProviderFIPSTest {
         }
         System.out.println("yes (version " + Fips.fipsVersion + ")");
 
-        /* Set Security property to skip FIPS CAST in wolfJSSE init.
-         * Must be set before WolfSSLProvider is constructed. */
-        Security.setProperty("wolfjsse.skipFIPSCAST", "true");
-        String skipCAST = Security.getProperty("wolfjsse.skipFIPSCAST");
-        System.out.println(
-            "wolfjsse.skipFIPSCAST = " + skipCAST);
-
         /* 1. Run all FIPS CASTs once through wolfJCE */
         System.out.print("Running FIPS CASTs via wolfJCE ... ");
         ret = Fips.runAllCast_fips();
@@ -271,8 +262,8 @@ public class DualProviderFIPSTest {
         }
         System.out.println("done (" + jce + ")");
 
-        /* 3. Register WolfSSLProvider (wolfJSSE), CASTs should be skipped via
-         * Security property */
+        /* 3. Register WolfSSLProvider (wolfJSSE), which skips the CASTs
+         * already run through wolfJCE */
         System.out.print("Registering WolfSSLProvider ... ");
         Security.insertProviderAt(new WolfSSLProvider(), 2);
         Provider jsse = Security.getProvider("wolfJSSE");

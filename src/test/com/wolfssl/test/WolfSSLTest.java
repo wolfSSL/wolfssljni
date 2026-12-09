@@ -28,7 +28,11 @@ import org.junit.Test;
 import org.junit.rules.TestRule;
 import static org.junit.Assert.*;
 
+import java.io.RandomAccessFile;
+import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.Security;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -36,6 +40,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import com.wolfssl.WolfCryptRSA;
 import com.wolfssl.WolfSSL;
 import com.wolfssl.WolfSSLContext;
 import com.wolfssl.WolfSSLException;
@@ -75,11 +80,46 @@ public class WolfSSLTest {
      * On FIPS builds, rerunning CASTs in each constructor fails other threads
      * using those algorithms at the same time. */
     @Test
-    public void test_WolfSSL_newWithConcurrentSessions()
-        throws InterruptedException, WolfSSLException {
+    public void test_WolfSSL_newWithConcurrentSessions() throws Exception {
+        newWithConcurrentSessions(false);
+    }
+
+    /* Same as above, but clears the WolfSSL once per process CAST flag before
+     * each constructor, so native init() must skip CASTs already run (as when
+     * wolfJCE runs them first) by checking their status. */
+    @Test
+    public void test_WolfSSL_newSkipsFipsCastsAlreadyRun() throws Exception {
+        newWithConcurrentSessions(true);
+    }
+
+    private void newWithConcurrentSessions(boolean clearCastFlag)
+        throws Exception {
+
+        Field castsDone = null;
+        if (clearCastFlag) {
+            /* skipFIPSCAST bypasses the native CAST code under test */
+            String skip = Security.getProperty("wolfjsse.skipFIPSCAST");
+            Assume.assumeTrue(skip == null ||
+                !skip.trim().equalsIgnoreCase("true"));
+            castsDone = WolfSSL.class.getDeclaredField("fipsCastsDone");
+            castsDone.setAccessible(true);
+        }
 
         /* First object runs the CASTs before session threads start */
         new WolfSSL();
+
+        /* Threads also RSA sign, since on FIPS v7 creating sessions alone
+         * does not fail while a CAST is re-run */
+        byte[] keyBuf = null;
+        if (WolfSSL.RsaEnabled()) {
+            try (RandomAccessFile keyFile = new RandomAccessFile(
+                WolfSSLTestCommon.getPath(
+                    "examples/certs/client-key.der"), "r")) {
+                keyBuf = new byte[(int)keyFile.length()];
+                keyFile.readFully(keyBuf);
+            }
+        }
+        final byte[] rsaKey = keyBuf;
 
         final int numThreads = 4;
         final AtomicBoolean stop = new AtomicBoolean(false);
@@ -92,12 +132,28 @@ public class WolfSSLTest {
             threads[i] = new Thread(new Runnable() {
                 public void run() {
                     try {
+                        WolfCryptRSA rsa = new WolfCryptRSA();
+                        ByteBuffer key = null;
+                        ByteBuffer in = ByteBuffer.allocateDirect(32);
+                        ByteBuffer out = ByteBuffer.allocateDirect(512);
+                        if (rsaKey != null) {
+                            key = ByteBuffer.allocateDirect(rsaKey.length);
+                            key.put(rsaKey);
+                        }
                         while (!stop.get()) {
                             WolfSSLContext ctx = new WolfSSLContext(
                                 WolfSSL.SSLv23_ClientMethod());
                             WolfSSLSession ssl = new WolfSSLSession(ctx);
                             ssl.freeSSL();
                             ctx.free();
+                            if (key != null) {
+                                int ret = rsa.doSign(in, 32, out,
+                                    new int[] { 512 }, key, rsaKey.length);
+                                if (ret != 0) {
+                                    throw new Exception(
+                                        "RSA sign failed: " + ret);
+                                }
+                            }
                             sessions.incrementAndGet();
                         }
                     } catch (Throwable t) {
@@ -115,6 +171,9 @@ public class WolfSSLTest {
                 Thread.sleep(1);
             }
             for (int i = 0; i < 20 && firstError.get() == null; i++) {
+                if (castsDone != null) {
+                    castsDone.setBoolean(null, false);
+                }
                 new WolfSSL();
             }
         } catch (WolfSSLException e) {

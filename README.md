@@ -725,14 +725,16 @@ wolfjsse.X509KeyManager.disableCache=true
 ```
 
 **wolfjsse.skipFIPSCAST (String)** - Can be used to skip FIPS CAST (Conditional
-Algorithm Self Test) up front execution during wolfJSSE initialization. This is
-useful when using both WolfSSLProvider (wolfJSSE) and WolfCryptProvider
-(wolfJCE) together with wolfCrypt FIPS. Both providers run all CASTs during
-init, which can cause `FIPS_NOT_ALLOWED_E` errors if done concurrently on
-different threads. Setting this to "true" allows the application to run CASTs
-once through wolfJCE's `Fips.runAllCast_fips()` before registering providers,
-avoiding duplicate CAST execution. Must be set before `WolfSSLProvider` is
-constructed:
+Algorithm Self Test) execution that happens up front during wolfJSSE
+initialization. wolfCrypt FIPS runs each algorithm CAST when an algorithm is
+first used. Without this set to true, wolfJSSE runs CASTs up front at
+initialization that have not been run yet. In older versions of wolfssljni,
+setting this to true was needed to avoid running CASTs twice when
+WolfSSLProvider (wolfJSSE) and WolfCryptProvider (wolfJCE) were used together.
+wolfJCE re-runs all CASTs, including ones that have already passed, so when
+using both providers register WolfCryptProvider first, or call wolfJCE's
+`Fips.runAllCast_fips()` before other threads use either provider. If used,
+this property must be set before `WolfSSLProvider` is constructed:
 
 ```
 wolfjsse.skipFIPSCAST=true
