@@ -47,6 +47,9 @@ import com.wolfssl.WolfSSLException;
  */
 public class WolfSSLUtil {
 
+    private static final char[] HEX_CHARS =
+        "0123456789ABCDEF".toCharArray();
+
     /**
      * Default constructor for WolfSSLUtil class.
      */
@@ -944,6 +947,34 @@ public class WolfSSLUtil {
         }
 
         return (octets == 4);
+    }
+
+    /**
+     * Convert a byte array to an uppercase hexadecimal String.
+     *
+     * @param bytes input byte array, may be null
+     *
+     * @return uppercase hex String with two characters per byte, or null
+     *         if bytes is null
+     */
+    static String bytesToHex(byte[] bytes) {
+
+        int i = 0;
+        int v = 0;
+        char[] hex = null;
+
+        if (bytes == null) {
+            return null;
+        }
+
+        hex = new char[bytes.length * 2];
+        for (i = 0; i < bytes.length; i++) {
+            v = bytes[i] & 0xFF;
+            hex[i * 2] = HEX_CHARS[v >>> 4];
+            hex[i * 2 + 1] = HEX_CHARS[v & 0x0F];
+        }
+
+        return new String(hex);
     }
 }
 
