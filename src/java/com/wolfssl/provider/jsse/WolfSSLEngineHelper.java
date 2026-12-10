@@ -1144,6 +1144,7 @@ public class WolfSSLEngineHelper {
         wicb = new WolfSSLInternalVerifyCb(authStore.getX509TrustManager(),
                                            this.clientMode, socket, engine,
                                            this.params);
+        wicb.setTrustedCerts(authStore.getTrustedCerts());
 
         if (tm instanceof com.wolfssl.provider.jsse.WolfSSLTrustX509) {
             /* use internal peer verification logic */

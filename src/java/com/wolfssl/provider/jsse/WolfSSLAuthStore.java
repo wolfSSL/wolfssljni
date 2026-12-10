@@ -40,6 +40,7 @@ import java.security.KeyStoreException;
 import java.security.KeyManagementException;
 import java.security.NoSuchAlgorithmException;
 import java.security.UnrecoverableKeyException;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.Arrays;
@@ -60,6 +61,7 @@ public class WolfSSLAuthStore {
 
     private X509KeyManager km = null;
     private X509TrustManager tm = null;
+    private X509Certificate[] trustedCerts = new X509Certificate[0];
     private SecureRandom sr = null;
     private String alias = null;
     private WolfSSLSessionContext serverCtx = null;
@@ -225,6 +227,22 @@ public class WolfSSLAuthStore {
      */
     protected X509TrustManager getX509TrustManager() {
         return this.tm;
+    }
+
+    /**
+     * Set the certs that the TrustManager trusted at SSLContext init
+     * @param certs trusted certs
+     */
+    void setTrustedCerts(X509Certificate[] certs) {
+        this.trustedCerts = certs;
+    }
+
+    /**
+     * Get the certs that the TrustManager trusted at SSLContext init
+     * @return trusted certs, or an empty array if there were none
+     */
+    X509Certificate[] getTrustedCerts() {
+        return this.trustedCerts;
     }
 
     /**

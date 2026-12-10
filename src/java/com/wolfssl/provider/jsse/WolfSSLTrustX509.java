@@ -66,6 +66,10 @@ import java.security.cert.Certificate;
 public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
 
     private KeyStore store = null;
+    private final WolfSSLCADistrustPolicy caDistrustPolicy;
+    private volatile WolfSSLCADistrustPolicy.TrustStoreIndex
+        trustStoreIndex = null;
+    private final Object trustStoreIndexLock = new Object();
 
     /** Endpoint Identification Algorithm not supported */
     static final int HOSTNAME_TYPE_UNSUPPORTED = 0;
@@ -80,7 +84,22 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
      * @param in KeyStore to use with this X509TrustManager
      */
     public WolfSSLTrustX509(KeyStore in) {
+        this(in, WolfSSLCADistrustPolicy.DEFAULT);
+    }
+
+    /**
+     * Create a TrustManager with a custom CA distrust policy.
+     *
+     * @param in KeyStore to use with this X509TrustManager
+     * @param distrustPolicy CA distrust policy instance, or null for default
+     */
+    WolfSSLTrustX509(KeyStore in, WolfSSLCADistrustPolicy distrustPolicy) {
         this.store = in;
+        if (distrustPolicy != null) {
+            this.caDistrustPolicy = distrustPolicy;
+        } else {
+            this.caDistrustPolicy = WolfSSLCADistrustPolicy.DEFAULT;
+        }
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "created new WolfSSLTrustX509");
@@ -222,16 +241,7 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
             Enumeration<String> aliases = ks.aliases();
             while (aliases.hasMoreElements()) {
                 String name = aliases.nextElement();
-                X509Certificate root = null;
-
-                if (ks.isKeyEntry(name)) {
-                    Certificate[] chain = ks.getCertificateChain(name);
-                    if (chain != null) {
-                        root = (X509Certificate) chain[0];
-                    }
-                } else {
-                    root = (X509Certificate) ks.getCertificate(name);
-                }
+                X509Certificate root = getX509Cert(ks, name);
 
                 if (root != null && root.getBasicConstraints() >= 0) {
                     if (root.getSubjectX500Principal().equals(issuer)) {
@@ -262,51 +272,54 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
                 "Failed to create native WolfSSLCertManager");
         }
 
-        for (i = 0; i < possibleCerts.size(); i++) {
-            final int tmpI = i;
+        try {
+            for (i = 0; i < possibleCerts.size(); i++) {
+                final int tmpI = i;
 
-            /* load candidate root CA as trusted */
-            encodedRoot = possibleCerts.get(tmpI).getEncoded();
-            ret = cm.CertManagerLoadCABuffer(encodedRoot, encodedRoot.length,
-                WolfSSL.SSL_FILETYPE_ASN1);
-            if (ret != WolfSSL.SSL_SUCCESS) {
-                cm.free();
-                throw new CertificateException(
-                    "Failed to load root CA DER into wolfSSL cert manager");
-            }
+                /* load candidate root CA as trusted */
+                encodedRoot = possibleCerts.get(tmpI).getEncoded();
+                ret = cm.CertManagerLoadCABuffer(encodedRoot,
+                    encodedRoot.length, WolfSSL.SSL_FILETYPE_ASN1);
+                if (ret != WolfSSL.SSL_SUCCESS) {
+                    throw new CertificateException(
+                        "Failed to load root CA DER into wolfSSL cert manager");
+                }
 
-            /* try to verify input cert */
-            encodedCert = cert.getEncoded();
-            ret = cm.CertManagerVerifyBuffer(encodedCert, encodedCert.length,
-                    WolfSSL.SSL_FILETYPE_ASN1);
-            if (ret != WolfSSL.SSL_SUCCESS) {
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "Potential root " + tmpI + " did not verify cert");
-            } else {
-                rootFound = true;
-                verifiedRootIdx = tmpI;
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "Found valid root: " +
-                    possibleCerts.get(tmpI).getSubjectX500Principal().getName());
-            }
+                /* try to verify input cert */
+                encodedCert = cert.getEncoded();
+                ret = cm.CertManagerVerifyBuffer(encodedCert,
+                    encodedCert.length, WolfSSL.SSL_FILETYPE_ASN1);
+                if (ret != WolfSSL.SSL_SUCCESS) {
+                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                        () -> "Potential root " + tmpI +
+                        " did not verify cert");
+                } else {
+                    rootFound = true;
+                    verifiedRootIdx = tmpI;
+                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                        () -> "Found valid root: " +
+                        possibleCerts.get(tmpI).getSubjectX500Principal()
+                            .getName());
+                }
 
-            /* unload CAs from WolfSSLCertManager */
-            ret = cm.CertManagerUnloadCAs();
-            if (ret != WolfSSL.SSL_SUCCESS) {
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "Error unloading root CAs from WolfSSLCertManager");
-                cm.free();
-                throw new CertificateException("Failed to unload root CA " +
-                    "from WolfSSLCertManager");
-            }
+                /* unload CAs from WolfSSLCertManager */
+                ret = cm.CertManagerUnloadCAs();
+                if (ret != WolfSSL.SSL_SUCCESS) {
+                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                        () -> "Error unloading root CAs from " +
+                        "WolfSSLCertManager");
+                    throw new CertificateException("Failed to unload root CA " +
+                        "from WolfSSLCertManager");
+                }
 
-            if (rootFound == true) {
-                break;
+                if (rootFound == true) {
+                    break;
+                }
             }
+        } finally {
+            /* Free native WolfSSLCertManager resources */
+            cm.free();
         }
-
-        /* Free native WolfSSLCertManager resources */
-        cm.free();
 
         if (rootFound == true) {
             return possibleCerts.get(verifiedRootIdx);
@@ -343,26 +356,14 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
             Enumeration<String> aliases = ks.aliases();
             while (aliases.hasMoreElements()) {
                 String alias = aliases.nextElement();
-                X509Certificate candidate = null;
-
-                if (ks.isKeyEntry(alias)) {
-                    java.security.cert.Certificate[] chain =
-                        ks.getCertificateChain(alias);
-                    if (chain != null && chain.length > 0) {
-                        candidate = (X509Certificate) chain[0];
-                    }
-                } else {
-                    java.security.cert.Certificate c = ks.getCertificate(alias);
-                    if (c instanceof X509Certificate) {
-                        candidate = (X509Certificate) c;
-                    }
-                }
+                X509Certificate candidate = getX509Cert(ks, alias);
 
                 if (candidate == null) {
                     continue;
                 }
 
-                /* Only CAs may act as issuers, unless peer certs are trusted */
+                /* Only CAs may act as issuers, unless peer certs are
+                 * trusted */
                 if (candidate.getBasicConstraints() < 0 &&
                     !WolfSSL.trustPeerCertEnabled()) {
                     continue;
@@ -416,6 +417,25 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
             return (this.store.getCertificateAlias(cert) != null);
         } catch (KeyStoreException e) {
             return false;
+        }
+    }
+
+    /**
+     * Get the minimum key size set in jdk.tls.disabledAlgorithms.
+     *
+     * @param alg key algorithm, "RSA" or "EC"
+     *
+     * @return minimum key size in bits, or 0 for no limit
+     * @throws CertificateException if the limit cannot be read
+     */
+    private static int getMinKeySize(String alg) throws CertificateException {
+
+        try {
+            return WolfSSLUtil.getDisabledAlgorithmsKeySizeLimit(alg);
+        } catch (WolfSSLException | NumberFormatException e) {
+            throw new CertificateException(
+                "Failed to read key size limits from " +
+                "jdk.tls.disabledAlgorithms", e);
         }
     }
 
@@ -523,21 +543,126 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
     }
 
     /**
+     * Build or return the cached TrustStoreIndex snapshot for the given
+     * accepted issuers, rebuilding if the issuer set has changed.
+     */
+    private WolfSSLCADistrustPolicy.TrustStoreIndex getTrustStoreIndex(
+        X509Certificate[] issuers) throws CertificateException {
+
+        WolfSSLCADistrustPolicy.TrustStoreIndex idx = this.trustStoreIndex;
+        if (idx != null && idx.matchesIssuers(issuers)) {
+            return idx;
+        }
+
+        synchronized (this.trustStoreIndexLock) {
+            idx = this.trustStoreIndex;
+            if (idx != null && idx.matchesIssuers(issuers)) {
+                return idx;
+            }
+            idx = this.caDistrustPolicy.buildTrustStoreIndex(issuers);
+            this.trustStoreIndex = idx;
+            return idx;
+        }
+    }
+
+    /**
+     * Enforce jdk.security.caDistrustPolicies against a verified TLS server
+     * certificate chain. Called by both WolfSSLInternalVerifyCb (when native
+     * verification succeeded) and WolfSSLTrustX509.certManagerVerify().
+     *
+     * @param peerChain Peer-sent certificate chain, leaf at index 0
+     * @param trusted   Trusted certs used to verify peerChain, or null to
+     *                  read them from the KeyStore
+     * @return accepted path from leaf to trust anchor, or null if no policy
+     *         applies or the leaf is itself a trust anchor
+     * @throws CertificateException if an active CA distrust policy rejects
+     *         the chain or if the trust anchor cannot be found
+     */
+    List<X509Certificate> checkServerCADistrust(X509Certificate[] peerChain,
+        X509Certificate[] trusted) throws CertificateException {
+
+        List<WolfSSLCADistrustPolicy.Policy> active = null;
+        List<WolfSSLCADistrustPolicy.Policy> dateMatched = null;
+        X509Certificate[] issuers = trusted;
+        X509Certificate[] usable = null;
+        int minRsaBits = 0;
+        int minEccBits = 0;
+
+        active = this.caDistrustPolicy.getActivePolicies();
+        if (active.isEmpty()) {
+            return null;
+        }
+
+        if (this.store == null) {
+            throw new CertificateException(
+                "TrustManager KeyStore null for " +
+                WolfSSLCADistrustPolicy.PROPERTY_NAME + " check");
+        }
+
+        if (peerChain == null || peerChain.length == 0 ||
+            peerChain[0] == null) {
+            throw new CertificateException(
+                "Peer certificate chain is null or empty for " +
+                WolfSSLCADistrustPolicy.PROPERTY_NAME + " check");
+        }
+
+        /* Filter policies by leaf notBefore before reading KeyStore */
+        dateMatched = WolfSSLCADistrustPolicy.filterPoliciesByDate(
+            active, peerChain[0].getNotBefore());
+        if (dateMatched.isEmpty()) {
+            return null;
+        }
+
+        /* getAcceptedIssuers() returns an empty array on read errors, which
+         * would skip this check */
+        if (issuers == null) {
+            try {
+                issuers = readAcceptedIssuers();
+            } catch (KeyStoreException e) {
+                throw new CertificateException(
+                    "Failed to read TrustManager KeyStore for " +
+                    WolfSSLCADistrustPolicy.PROPERTY_NAME + " check", e);
+            }
+        }
+
+        /* Drop intermediates that verification skips for key size */
+        minRsaBits = getMinKeySize("RSA");
+        minEccBits = getMinKeySize("EC");
+        usable = peerChain.clone();
+        for (int i = 1; i < usable.length; i++) {
+            try {
+                checkCertKeySize(usable[i], minRsaBits, minEccBits);
+            } catch (CertificateException e) {
+                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                    () -> "CA distrust check skipping intermediate CA due " +
+                    "to key size limit: " + e.getMessage());
+                usable[i] = null;
+            }
+        }
+
+        return this.caDistrustPolicy.checkServerChain(usable,
+            getTrustStoreIndex(issuers), dateMatched);
+    }
+
+    /**
      * Verify cert chain using WolfSSLCertManager.
      * Do all loading and verification in one function to avoid holding native
      * resources at the object/class level.
      *
-     * @param certs       Certificate chain to validate
-     * @param type        Authentication type
-     * @param returnChain Boolean (true/false), return validation chain or not
+     * @param certs           Certificate chain to validate
+     * @param type            Authentication type
+     * @param returnChain     Boolean (true/false), return validation chain
+     *                        or not
+     * @param checkCADistrust Boolean (true/false), enforce CA distrust
+     *                        policies (TLS server authentication only)
      *
      * @return Complete chain used for validation, including root CA, if
      * returnChain is true. Otherwise, if returnChain is false return NULL
      * @throws CertificateException on verification error/failure
      */
     private List<X509Certificate> certManagerVerify(
-        X509Certificate[] certs, String type, boolean returnChain)
-        throws CertificateException {
+        X509Certificate[] certs, String type, boolean returnChain,
+        boolean checkCADistrust) throws CertificateException {
 
         int ret;
         int minRsaBits = 0;
@@ -547,6 +672,7 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
 
         X509Certificate rootCA = null;
         List<X509Certificate> fullChain = null;
+        List<X509Certificate> acceptedPath = null;
         CertificateException skippedKeySizeEx = null;
         X509Certificate skippedKeySizeCert = null;
 
@@ -559,14 +685,8 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
          * direct TrustManager calls and handshake fallback verification when
          * native verification fails (when native passes, it uses the limits
          * set at SSLContext init time). */
-        try {
-            minRsaBits = WolfSSLUtil.getDisabledAlgorithmsKeySizeLimit("RSA");
-            minEccBits = WolfSSLUtil.getDisabledAlgorithmsKeySizeLimit("EC");
-        } catch (WolfSSLException | NumberFormatException e) {
-            throw new CertificateException(
-                "Failed to read key size limits from " +
-                "jdk.tls.disabledAlgorithms", e);
-        }
+        minRsaBits = getMinKeySize("RSA");
+        minEccBits = getMinKeySize("EC");
 
         /* create new WolfSSLCertManager */
         try {
@@ -675,14 +795,9 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
                 }
 
                 /* Only load chain certs that may sign certs, or KeyStore
-                 * entries when peer certs are trusted. getBasicConstraints()
-                 * returns -1 unless the cert has basicConstraints cA=true.
-                 * getKeyUsage() is null when the extension is absent, and
-                 * index 5 is the keyCertSign bit */
-                boolean[] keyUsage = sortedCerts[tmpI].getKeyUsage();
+                 * entries when peer certs are trusted. */
                 boolean mayIssue =
-                    (sortedCerts[tmpI].getBasicConstraints() >= 0) &&
-                    (keyUsage == null || (keyUsage.length > 5 && keyUsage[5]));
+                    WolfSSLUtil.mayIssueCertificates(sortedCerts[tmpI]);
 
                 if (!mayIssue && WolfSSL.trustPeerCertEnabled()) {
                     mayIssue = isTrustAnchor(sortedCerts[tmpI]);
@@ -806,7 +921,14 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
             cm.free();
         }
 
-        if (returnChain) {
+        if (checkCADistrust) {
+            acceptedPath = checkServerCADistrust(certs, null);
+        }
+
+        if (returnChain && (acceptedPath != null)) {
+            fullChain = acceptedPath;
+        }
+        else if (returnChain) {
             /* Find root CA from KeyStore to append to chain. Use the last
              * cert in fullChain (last verified intermediate) to find its
              * issuer root CA. */
@@ -1159,7 +1281,7 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
         }
 
         /* Verify cert chain, throw CertificateException if not valid */
-        certManagerVerify(certs, type, false);
+        certManagerVerify(certs, type, false, false);
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "leaving checkClientTrusted(), success");
@@ -1198,7 +1320,7 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
         }
 
         /* Verify cert chain, throw CertificateException if not valid */
-        certManagerVerify(certs, type, false);
+        certManagerVerify(certs, type, false, false);
 
         /* Verify hostname if right criteria matches */
         verifyHostname(certs[0], socket, null, false);
@@ -1223,7 +1345,7 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
         }
 
         /* Verify cert chain, throw CertificateException if not valid */
-        certManagerVerify(certs, type, false);
+        certManagerVerify(certs, type, false, false);
 
         /* Verify hostname if right criteria matches */
         verifyHostname(certs[0], null, engine, false);
@@ -1261,7 +1383,7 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
         }
 
         /* Verify cert chain, throw CertificateException if not valid */
-        certManagerVerify(certs, type, false);
+        certManagerVerify(certs, type, false, true);
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "leaving checkServerTrusted(certs, type), success");
@@ -1283,7 +1405,7 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
         }
 
         /* Verify cert chain, throw CertificateException if not valid */
-        certManagerVerify(certs, type, false);
+        certManagerVerify(certs, type, false, true);
 
         /* Verify hostname if right criteria matches */
         verifyHostname(certs[0], socket, null, true);
@@ -1308,7 +1430,7 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
         }
 
         /* Verify cert chain, throw CertificateException if not valid */
-        certManagerVerify(certs, type, false);
+        certManagerVerify(certs, type, false, true);
 
         /* Verify hostname if right criteria matches */
         verifyHostname(certs[0], null, engine, true);
@@ -1341,7 +1463,7 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered checkServerTrusted(cert, type, host)");
 
-        certList = certManagerVerify(certs, type, true);
+        certList = certManagerVerify(certs, type, true, true);
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "leaving checkServerTrusted(certs, type, host), success");
@@ -1507,41 +1629,73 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
         }
 
         try {
-            List<X509Certificate> CAs = new ArrayList<X509Certificate>();
-            /* Store the alias of all CAs */
-            Enumeration<String> aliases = store.aliases();
-            while (aliases.hasMoreElements()) {
-                final String name = aliases.nextElement();
-                X509Certificate cert = null;
-
-                if (store.isKeyEntry(name)) {
-                    Certificate[] chain = store.getCertificateChain(name);
-                    if (chain != null)
-                        cert = (X509Certificate) chain[0];
-                } else {
-                    cert = (X509Certificate) store.getCertificate(name);
-                }
-
-                /* Add certificate entry as trusted if either:
-                 * 1. X509v3 Basic Constraint CA:TRUE is set, or
-                 * 2. Native wolfSSL has been compiled with
-                 *    WOLFSSL_TRUST_PEER_CERT defined.
-                 * SunJSSE implementation just adds all certificate entries
-                 * it finds in the provided KeyStore as trusted, so this
-                 * behavior does vary slightly from the default Sun
-                 * implementation. */
-                if (cert != null &&
-                    (cert.getBasicConstraints() >= 0 ||
-                     WolfSSL.trustPeerCertEnabled())) {
-                    CAs.add(cert);
-                }
-            }
-
-            return CAs.toArray(new X509Certificate[CAs.size()]);
-
+            return readAcceptedIssuers();
         } catch (KeyStoreException ex) {
             return new X509Certificate[0];
         }
+    }
+
+    /**
+     * Get the X.509 cert stored under a KeyStore alias. For a key entry, get
+     * the first cert in its chain.
+     *
+     * @param ks    KeyStore to read
+     * @param alias KeyStore alias
+     * @return the cert, or null if the alias has no X.509 cert
+     * @throws KeyStoreException if the KeyStore cannot be read
+     */
+    private static X509Certificate getX509Cert(KeyStore ks, String alias)
+        throws KeyStoreException {
+
+        Certificate cert = null;
+
+        if (ks.isKeyEntry(alias)) {
+            Certificate[] chain = ks.getCertificateChain(alias);
+            if (chain != null && chain.length > 0) {
+                cert = chain[0];
+            }
+        } else {
+            cert = ks.getCertificate(alias);
+        }
+
+        if (cert instanceof X509Certificate) {
+            return (X509Certificate) cert;
+        }
+
+        return null;
+    }
+
+    /**
+     * Read the trusted certs from this TrustManager's KeyStore.
+     *
+     * @return trusted certs, or an empty array if there are none
+     * @throws KeyStoreException if the KeyStore cannot be read
+     */
+    private X509Certificate[] readAcceptedIssuers() throws KeyStoreException {
+
+        boolean trustPeerCert = WolfSSL.trustPeerCertEnabled();
+        List<X509Certificate> CAs = new ArrayList<X509Certificate>();
+        /* Store the alias of all CAs */
+        Enumeration<String> aliases = store.aliases();
+        while (aliases.hasMoreElements()) {
+            final String name = aliases.nextElement();
+            X509Certificate cert = getX509Cert(store, name);
+
+            /* Add certificate entry as trusted if either:
+             * 1. X509v3 Basic Constraint CA:TRUE is set, or
+             * 2. Native wolfSSL has been compiled with
+             *    WOLFSSL_TRUST_PEER_CERT defined.
+             * SunJSSE implementation just adds all certificate entries
+             * it finds in the provided KeyStore as trusted, so this
+             * behavior does vary slightly from the default Sun
+             * implementation. */
+            if (cert != null &&
+                (cert.getBasicConstraints() >= 0 || trustPeerCert)) {
+                CAs.add(cert);
+            }
+        }
+
+        return CAs.toArray(new X509Certificate[CAs.size()]);
     }
 
     @SuppressWarnings({"deprecation", "removal"})

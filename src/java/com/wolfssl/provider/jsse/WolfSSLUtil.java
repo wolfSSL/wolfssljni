@@ -33,6 +33,7 @@ import java.security.KeyStore;
 import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
 import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
 import javax.net.ssl.SSLException;
 
 import com.wolfssl.WolfSSL;
@@ -46,6 +47,12 @@ import com.wolfssl.WolfSSLException;
  * @author wolfSSL
  */
 public class WolfSSLUtil {
+
+    /* Index of the keyCertSign bit in X509Certificate.getKeyUsage() */
+    private static final int KEY_USAGE_KEY_CERT_SIGN = 5;
+
+    private static final char[] HEX_CHARS =
+        "0123456789ABCDEF".toCharArray();
 
     /**
      * Default constructor for WolfSSLUtil class.
@@ -944,6 +951,57 @@ public class WolfSSLUtil {
         }
 
         return (octets == 4);
+    }
+
+    /**
+     * Check if a cert may sign other certs. It must be a CA, and its
+     * KeyUsage, if present, must include keyCertSign.
+     *
+     * @param cert certificate to check
+     *
+     * @return true if cert may sign other certs
+     */
+    static boolean mayIssueCertificates(X509Certificate cert) {
+
+        boolean[] keyUsage = null;
+
+        if (cert.getBasicConstraints() < 0) {
+            return false;
+        }
+
+        keyUsage = cert.getKeyUsage();
+
+        return (keyUsage == null) ||
+            (keyUsage.length > KEY_USAGE_KEY_CERT_SIGN &&
+             keyUsage[KEY_USAGE_KEY_CERT_SIGN]);
+    }
+
+    /**
+     * Convert a byte array to an uppercase hexadecimal String.
+     *
+     * @param bytes input byte array, may be null
+     *
+     * @return uppercase hex String with two characters per byte, or null
+     *         if bytes is null
+     */
+    static String bytesToHex(byte[] bytes) {
+
+        int i = 0;
+        int v = 0;
+        char[] hex = null;
+
+        if (bytes == null) {
+            return null;
+        }
+
+        hex = new char[bytes.length * 2];
+        for (i = 0; i < bytes.length; i++) {
+            v = bytes[i] & 0xFF;
+            hex[i * 2] = HEX_CHARS[v >>> 4];
+            hex[i * 2 + 1] = HEX_CHARS[v & 0x0F];
+        }
+
+        return new String(hex);
     }
 }
 

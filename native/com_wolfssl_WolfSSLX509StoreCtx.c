@@ -133,3 +133,25 @@ JNIEXPORT jobjectArray JNICALL Java_com_wolfssl_WolfSSLX509StoreCtx_X509_1STORE_
 #endif
 }
 
+JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLX509StoreCtx_X509_1STORE_1CTX_1getErrorDepth
+  (JNIEnv* jenv, jclass jcl, jlong ctx)
+{
+/* Without WOLFSSL_ALWAYS_VERIFY_CB, native may skip the callback at depth 0 */
+#if defined(OPENSSL_EXTRA) && defined(WOLFSSL_ALWAYS_VERIFY_CB)
+    WOLFSSL_X509_STORE_CTX* store = (WOLFSSL_X509_STORE_CTX*)(uintptr_t)ctx;
+    (void)jenv;
+    (void)jcl;
+
+    if (store == NULL) {
+        return (jint)BAD_FUNC_ARG;
+    }
+
+    return (jint)wolfSSL_X509_STORE_CTX_get_error_depth(store);
+#else
+    (void)jenv;
+    (void)jcl;
+    (void)ctx;
+    return (jint)NOT_COMPILED_IN;
+#endif
+}
+

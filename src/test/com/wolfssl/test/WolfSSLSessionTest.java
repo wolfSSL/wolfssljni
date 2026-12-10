@@ -42,7 +42,9 @@ import java.net.UnknownHostException;
 import java.net.ConnectException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.logging.Handler;
 import java.util.logging.Logger;
 import java.util.logging.StreamHandler;
@@ -69,6 +71,7 @@ import com.wolfssl.WolfSSLPskServerCallback;
 import com.wolfssl.WolfSSLTls13SecretCallback;
 import com.wolfssl.WolfSSLSession;
 import com.wolfssl.WolfSSLVerifyCallback;
+import com.wolfssl.WolfSSLX509StoreCtx;
 import com.wolfssl.WolfSSLByteBufferIORecvCallback;
 import com.wolfssl.WolfSSLByteBufferIOSendCallback;
 
@@ -6496,6 +6499,111 @@ public class WolfSSLSessionTest {
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
             }
+        }
+    }
+
+    /* Verify callback that records the depth of each cert */
+    private static class DepthVerifyCb implements WolfSSLVerifyCallback {
+        final List<Integer> depths = new ArrayList<Integer>();
+        public int verifyCallback(int preverify_ok, long x509StorePtr) {
+            try {
+                depths.add(
+                    new WolfSSLX509StoreCtx(x509StorePtr).getErrorDepth());
+            } catch (WolfSSLException e) {
+                return 0;
+            }
+            return preverify_ok;
+        }
+    }
+
+    /* Verify that getErrorDepth() returns 0 for the peer cert, which comes
+     * last, and a greater depth for every other cert in the chain. */
+    @Test
+    public void test_WolfSSLX509StoreCtx_getErrorDepth() throws Exception {
+
+        Assume.assumeTrue(WolfSSL.RsaEnabled() && WolfSSL.FileSystemEnabled());
+
+        int ret;
+        int err;
+        Socket cliSock = null;
+        WolfSSLSession ssl = null;
+        WolfSSLContext srvCtx = null;
+        WolfSSLContext cliCtx = null;
+        ServerSocket srvSocket = null;
+        ExecutorService es = null;
+        Future<int[]> srvFuture = null;
+        DepthVerifyCb cb = new DepthVerifyCb();
+        ByteArrayOutputStream chain = new ByteArrayOutputStream();
+
+        for (String name : new String[] {
+            "server-int-cert.pem", "ca-int2-cert.pem", "ca-int-cert.pem" }) {
+            chain.write(Files.readAllBytes(Paths.get(WolfSSLTestCommon.getPath(
+                "examples/certs/intermediate/" + name))));
+        }
+
+        try {
+            srvSocket = WolfSSLTestCommon.createServerSocket(0);
+            srvSocket.setSoTimeout(10000);
+
+            /* Same key as server-cert.pem */
+            srvCtx = createAndSetupWolfSSLContext(srvCert, srvKey,
+                WolfSSL.SSL_FILETYPE_PEM, cliCert,
+                WolfSSL.SSLv23_ServerMethod());
+            assertEquals(WolfSSL.SSL_SUCCESS, srvCtx.useCertificateChainBuffer(
+                chain.toByteArray(), chain.size()));
+            cliCtx = createAndSetupWolfSSLContext(cliCert, cliKey,
+                WolfSSL.SSL_FILETYPE_PEM, caCert,
+                WolfSSL.SSLv23_ClientMethod());
+
+            es = Executors.newSingleThreadExecutor();
+            srvFuture = runOneShotTlsServer(srvSocket, srvCtx, es);
+
+            cliSock = new Socket("localhost", srvSocket.getLocalPort());
+            cliSock.setSoTimeout(10000);
+            ssl = new WolfSSLSession(cliCtx);
+            assertEquals(WolfSSL.SSL_SUCCESS, ssl.setFd(cliSock));
+            ssl.setVerify(WolfSSL.SSL_VERIFY_PEER, cb);
+
+            do {
+                ret = ssl.connect();
+                err = ssl.getError(ret);
+            } while (ret != WolfSSL.SSL_SUCCESS &&
+                     (err == WolfSSL.SSL_ERROR_WANT_READ ||
+                      err == WolfSSL.SSL_ERROR_WANT_WRITE));
+            assertEquals("connect() error " + err, WolfSSL.SSL_SUCCESS, ret);
+            srvFuture.get(10, TimeUnit.SECONDS);
+
+        } finally {
+            if (ssl != null) {
+                ssl.freeSSL();
+            }
+            if (cliSock != null) {
+                cliSock.close();
+            }
+            if (srvSocket != null) {
+                srvSocket.close();
+            }
+            if (es != null) {
+                es.shutdownNow();
+                es.awaitTermination(5, TimeUnit.SECONDS);
+            }
+            if (cliCtx != null) {
+                cliCtx.free();
+            }
+            if (srvCtx != null) {
+                srvCtx.free();
+            }
+        }
+
+        Assume.assumeFalse("wolfSSL lacks WOLFSSL_ALWAYS_VERIFY_CB",
+            cb.depths.isEmpty() ||
+            cb.depths.contains(WolfSSL.NOT_COMPILED_IN));
+
+        String msg = "Depths: " + cb.depths;
+        int last = cb.depths.size() - 1;
+        assertEquals(msg, 0, cb.depths.get(last).intValue());
+        for (int depth : cb.depths.subList(0, last)) {
+            assertTrue(msg, depth > 0);
         }
     }
 

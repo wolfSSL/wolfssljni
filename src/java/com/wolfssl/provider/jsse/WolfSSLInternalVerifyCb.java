@@ -38,6 +38,7 @@ import javax.net.ssl.X509ExtendedTrustManager;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -51,6 +52,11 @@ import java.util.List;
 public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
 
     private X509TrustManager tm = null;
+    private X509Certificate[] trustedCerts = null;
+
+    /* Last chain the TrustManager accepted */
+    private X509Certificate[] acceptedCerts = null;
+
     private boolean clientMode;
     private WolfSSLParameters params = null;
 
@@ -92,6 +98,16 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
     }
 
     /**
+     * Set the trusted certs to check CA distrust policies against.
+     *
+     * @param certs trusted certs, or null to read them from the
+     *              TrustManager's KeyStore
+     */
+    void setTrustedCerts(X509Certificate[] certs) {
+        this.trustedCerts = certs;
+    }
+
+    /**
      * Reset internal variables back to null/default.
      */
     protected void clearInternalVars() {
@@ -99,6 +115,8 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
         this.callingEngine = null;
         this.params = null;
         this.tm = null;
+        this.trustedCerts = null;
+        this.acceptedCerts = null;
         this.verifyException = null;
     }
 
@@ -529,6 +547,7 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
     @SuppressWarnings("deprecation")
     public int verifyCallback(int preverify_ok, long x509StorePtr) {
 
+        int depth = 0;
         WolfSSLCertificate[] certs = null;
         String authType = null;
         X509Certificate[] x509certs = new X509Certificate[0];
@@ -562,6 +581,7 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
              * store.getCerts() should be listed in order of peer to root */
             WolfSSLX509StoreCtx store = new WolfSSLX509StoreCtx(x509StorePtr);
             certs = store.getCerts();
+            depth = store.getErrorDepth();
 
         } catch (WolfSSLException e) {
             /* failed to get certs from native, give app null array */
@@ -604,13 +624,28 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
             }
         }
 
-        /* Case where native wolfSSL verification was already done and passed
-         * and we only want to do hostname verification if needed additionally.
-         * We do that here and return before going on to additional
-         * checkServerTrusted/checkClientTrusted() so that we do not
-         * duplicate verification. */
+        /* Native verification passed. Enforce CA distrust policies on server
+         * chains and verify the hostname if needed, then return without
+         * verifying again. */
         if ((preverify_ok == 1) && (x509certs.length > 0) &&
             (tm instanceof WolfSSLTrustX509)) {
+            /* Native calls back for each cert in the chain, peer cert last
+             * at depth 0. Check policies only then, or every time if depth
+             * is unknown (negative). The TrustManager has already checked a
+             * chain that it accepted. */
+            boolean checked = Arrays.equals(x509certs, this.acceptedCerts);
+            if (this.clientMode && depth <= 0 && !checked) {
+                try {
+                    ((WolfSSLTrustX509)tm).checkServerCADistrust(
+                        x509certs, this.trustedCerts);
+                } catch (CertificateException | RuntimeException e) {
+                    this.verifyException = e;
+                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                        () -> "CA distrust policy rejected server cert: " +
+                        e.getMessage());
+                    return 0;
+                }
+            }
             return verifyHostnameOnly(x509certs[0]);
         }
 
@@ -665,6 +700,7 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
                 /* Abort handshake, verification failed */
                 return 0;
             }
+            this.acceptedCerts = x509certs;
         }
 
         /* Provider-level hostname verify for basic X509TrustManager

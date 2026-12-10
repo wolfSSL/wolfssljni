@@ -37,6 +37,7 @@ public class WolfSSLX509StoreCtx {
     private final Object ctxLock = new Object();
 
     static native byte[][] X509_STORE_CTX_getDerCerts(long ctxPtr);
+    static native int X509_STORE_CTX_getErrorDepth(long ctxPtr);
 
     /**
      * Create new WolfSSLX509StoreCtx object
@@ -110,6 +111,28 @@ public class WolfSSLX509StoreCtx {
         }
 
         return certs;
+    }
+
+    /**
+     * Get the chain depth of the certificate passed to the verify callback.
+     *
+     * Native wolfSSL calls back for the peer certificate last, at depth 0.
+     *
+     * @return chain depth, or WolfSSL.NOT_COMPILED_IN if native wolfSSL may
+     *         skip the callback at depth 0
+     * @throws IllegalStateException if object has been freed
+     */
+    public int getErrorDepth() throws IllegalStateException {
+
+        confirmObjectIsActive();
+
+        synchronized (ctxLock) {
+            WolfSSLDebug.log(getClass(), WolfSSLDebug.Component.JNI,
+                WolfSSLDebug.INFO, this.ctxPtr,
+                () -> "entering getErrorDepth()");
+
+            return X509_STORE_CTX_getErrorDepth(this.ctxPtr);
+        }
     }
 }
 
