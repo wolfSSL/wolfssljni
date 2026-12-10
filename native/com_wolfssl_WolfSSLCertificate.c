@@ -32,6 +32,8 @@
 #include <wolfssl/wolfcrypt/asn.h>
 #include <wolfssl/wolfcrypt/asn_public.h>
 #include <wolfssl/openssl/evp.h>    /* for EVP_PKEY functions */
+#include <wolfssl/openssl/bn.h>     /* for WOLFSSL_BIGNUM functions */
+#include <wolfssl/openssl/asn1.h>   /* for WOLFSSL_ASN1_INTEGER functions */
 #include <wolfssl/openssl/x509v3.h> /* for WOLFSSL_X509_EXTENSION */
 #include <wolfssl/error-ssl.h>
 
@@ -371,6 +373,43 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLCertificate_X509_1add_1ext_1via_1
 #endif
 }
 
+#if !defined(WOLFCRYPT_ONLY) && !defined(NO_CERTS) && defined(OPENSSL_EXTRA)
+/* Set basicConstraints pathlen compatible with both pre-PR #12172 wolfSSL
+ * and post-PR #12172 wolfSSL before adding the extension to WOLFSSL_X509.
+ * Probes wolfSSL_ASN1_INTEGER_set(pathlenInt, 0):
+ * - Pre-PR #12172 encodes DER TLV (02 01 00, length 3) and wolfSSL_X509_add_ext
+ *   reads pathlen->length directly as the pathLen value.
+ * - Post-PR #12172 encodes raw magnitude bytes (00, length 1) and
+ *   wolfSSL_X509_add_ext decodes via wolfSSL_ASN1_INTEGER_get(). */
+int NativeX509SetPathLen(WOLFSSL_ASN1_INTEGER* pathlenInt, int pathLen)
+{
+    int ret;
+
+    if ((pathlenInt == NULL) || (pathLen < 0)) {
+        return WOLFSSL_FAILURE;
+    }
+
+    ret = wolfSSL_ASN1_INTEGER_set(pathlenInt, 0);
+    if (ret != WOLFSSL_SUCCESS) {
+        return WOLFSSL_FAILURE;
+    }
+
+    if ((pathlenInt->length == 3) && (pathlenInt->data != NULL) &&
+        (pathlenInt->data[0] == ASN_INTEGER) &&
+        (pathlenInt->data[1] == 1) && (pathlenInt->data[2] == 0)) {
+        pathlenInt->length = pathLen;
+        return WOLFSSL_SUCCESS;
+    }
+
+    ret = wolfSSL_ASN1_INTEGER_set(pathlenInt, (long)pathLen);
+    if (ret != WOLFSSL_SUCCESS) {
+        return WOLFSSL_FAILURE;
+    }
+
+    return WOLFSSL_SUCCESS;
+}
+#endif
+
 JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLCertificate_X509_1add_1ext_1via_1set_1object_1boolean
   (JNIEnv* jenv, jclass jcl, jlong x509Ptr, jint nid, jboolean extValue, jboolean isCritical, jint pathLen)
 {
@@ -429,7 +468,7 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLCertificate_X509_1add_1ext_1via_1
             ret = WOLFSSL_FAILURE;
         }
         else {
-            obj->pathlen->length = pathLen;
+            ret = NativeX509SetPathLen(obj->pathlen, (int)pathLen);
         }
     }
 
@@ -554,12 +593,14 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLCertificate_X509_1set_1notAfter
 JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLCertificate_X509_1set_1serialNumber
   (JNIEnv* jenv, jclass jcl, jlong x509Ptr, jbyteArray serialBytes)
 {
-#if !defined(WOLFCRYPT_ONLY) && !defined(NO_CERTS) && \
-    (defined(OPENSSL_EXTRA) || defined(OPENSSL_EXTRA_X509_SMALL))
+#if !defined(WOLFCRYPT_ONLY) && !defined(NO_CERTS) && defined(OPENSSL_EXTRA)
     WOLFSSL_X509* x509 = (WOLFSSL_X509*)(uintptr_t)x509Ptr;
     WOLFSSL_ASN1_INTEGER* serial = NULL;
+    WOLFSSL_BIGNUM* bn = NULL;
     byte* serialBuf = NULL;
     int serialSz = 0;
+    int i = 0;
+    int nonZero = 0;
     int ret = WOLFSSL_SUCCESS;
     (void)jcl;
 
@@ -570,25 +611,36 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLCertificate_X509_1set_1serialNumb
     serialBuf = (byte*)(*jenv)->GetByteArrayElements(jenv, serialBytes, NULL);
     serialSz = (*jenv)->GetArrayLength(jenv, serialBytes);
 
-    if (serialBuf == NULL || serialSz == 0) {
+    /* Reject null, empty, oversized, negative two's-complement, or zero
+     * serial bytes (RFC 5280 caps DER-encoded serials at 20 octets) */
+    if (serialBuf == NULL || serialSz <= 0 ||
+        serialSz > CTC_SERIAL_SIZE || (serialBuf[0] & 0x80) != 0) {
         ret = WOLFSSL_FAILURE;
+    }
+    if (ret == WOLFSSL_SUCCESS) {
+        for (i = 0; i < serialSz; i++) {
+            if (serialBuf[i] != 0) {
+                nonZero = 1;
+                break;
+            }
+        }
+        if (!nonZero) {
+            ret = WOLFSSL_FAILURE;
+        }
     }
 
     if (ret == WOLFSSL_SUCCESS) {
-        serial = wolfSSL_ASN1_INTEGER_new();
-        if (serial == NULL) {
-            ret = WOLFSSL_FAILURE;
-        }
-        else if (serialSz > (int)(serial->dataMax - 2)) {
-            wolfSSL_ASN1_INTEGER_free(serial);
-            serial = NULL;
+        bn = wolfSSL_BN_bin2bn(serialBuf, serialSz, NULL);
+        if (bn == NULL) {
             ret = WOLFSSL_FAILURE;
         }
         else {
-            serial->data[0] = ASN_INTEGER;
-            serial->data[1] = serialSz;
-            XMEMCPY(&serial->data[2], serialBuf, serialSz);
-            serial->length = serialSz + 2;
+            serial = wolfSSL_BN_to_ASN1_INTEGER(bn, NULL);
+            wolfSSL_BN_free(bn);
+            bn = NULL;
+            if (serial == NULL) {
+                ret = WOLFSSL_FAILURE;
+            }
         }
     }
 

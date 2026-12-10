@@ -34,9 +34,12 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Field;
+import java.math.BigInteger;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.security.InvalidKeyException;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.Provider;
 import java.security.PublicKey;
@@ -79,6 +82,7 @@ import org.junit.rules.TestRule;
 import com.wolfssl.WolfSSL;
 import com.wolfssl.WolfSSLCertificate;
 import com.wolfssl.WolfSSLException;
+import com.wolfssl.WolfSSLX509Name;
 import com.wolfssl.test.WolfSSLTestCommon;
 import com.wolfssl.provider.jsse.WolfSSLProvider;
 import com.wolfssl.provider.jsse.WolfSSLX509;
@@ -1149,6 +1153,174 @@ public class WolfSSLX509Test {
         } catch (Exception e) {
             fail("Exception during X500Principal test: " + e.getMessage());
         }
+    }
+
+    @Test
+    public void testGetSerialNumberHighBitMatchesJdk() throws Exception {
+
+        Assume.assumeTrue(WolfSSL.RsaEnabled());
+
+        BigInteger expectedSerial = new BigInteger(
+            "80112233445566778899AABBCCDDEEFF", 16);
+        Date now = new Date();
+        Date later = new Date(now.getTime() + 86400000L);
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+
+        WolfSSLCertificate gen = new WolfSSLCertificate();
+        WolfSSLCertificate genSmall = new WolfSSLCertificate();
+        WolfSSLX509Name name = new WolfSSLX509Name();
+        WolfSSLX509 wolfCert = null;
+        WolfSSLX509 negWolfCert = null;
+        WolfSSLX509 v1PosWolfCert = null;
+        WolfSSLX509 v1NegWolfCert = null;
+        try {
+            name.setCommonName("highbit-serial.example.com");
+            try {
+                gen.setNotBefore(now);
+                gen.setNotAfter(later);
+                gen.setSerialNumber(expectedSerial);
+                gen.setSubjectName(name);
+                gen.setPublicKey(kp.getPublic());
+                /* Before signCert(), DER is not yet generated */
+                assertEquals(expectedSerial, gen.getSerial());
+                gen.signCert(kp.getPrivate(), "SHA256");
+            } catch (WolfSSLException e) {
+                String msg = e.getMessage();
+                if (msg != null && (msg.contains("NOT_COMPILED_IN") ||
+                    msg.contains(String.valueOf(WolfSSL.NOT_COMPILED_IN)))) {
+                    Assume.assumeNoException(
+                        "Certificate generation not compiled in", e);
+                }
+                throw e;
+            }
+
+            byte[] der = gen.getDer();
+            CertificateFactory cf = CertificateFactory.getInstance("X.509");
+            X509Certificate jdkCert = (X509Certificate)cf.generateCertificate(
+                new ByteArrayInputStream(der));
+            wolfCert = new WolfSSLX509(der);
+
+            assertEquals(expectedSerial, jdkCert.getSerialNumber());
+            assertEquals(jdkCert.getSerialNumber(), wolfCert.getSerialNumber());
+            /* Second call exercises cached serialNumber path */
+            assertEquals(jdkCert.getSerialNumber(), wolfCert.getSerialNumber());
+
+            /* Non-conforming certificate with negative DER serial (02 01 FF =
+             * -1) must also match JDK X509Certificate.getSerialNumber(). */
+            genSmall.setNotBefore(now);
+            genSmall.setNotAfter(later);
+            genSmall.setSerialNumber(BigInteger.valueOf(0x42));
+            genSmall.setSubjectName(name);
+            genSmall.setPublicKey(kp.getPublic());
+            genSmall.signCert(kp.getPrivate(), "SHA256");
+
+            byte[] negDer = genSmall.getDer();
+            int patched = 0;
+            for (int i = 0; i + 2 < negDer.length && i < 32; i++) {
+                if (negDer[i] == 0x02 && negDer[i + 1] == 0x01 &&
+                    negDer[i + 2] == 0x42) {
+                    negDer[i + 2] = (byte)0xFF;
+                    patched++;
+                    break;
+                }
+            }
+            assertEquals("Expected to locate 1-byte serial TLV", 1, patched);
+
+            X509Certificate negJdkCert =
+                (X509Certificate)cf.generateCertificate(
+                    new ByteArrayInputStream(negDer));
+            negWolfCert = new WolfSSLX509(negDer);
+
+            assertEquals(BigInteger.valueOf(-1), negJdkCert.getSerialNumber());
+            assertEquals(negJdkCert.getSerialNumber(),
+                negWolfCert.getSerialNumber());
+
+            /* Overwriting a negative-serial cert (-1, 0xFF) with the positive
+             * serial of the same magnitude (255, 0x00 0xFF) must return +255,
+             * not the stale negative DER serial. */
+            WolfSSLCertificate negReloaded = new WolfSSLCertificate(negDer,
+                WolfSSL.SSL_FILETYPE_ASN1);
+            try {
+                assertEquals(BigInteger.valueOf(-1), negReloaded.getSerial());
+                negReloaded.setSerialNumber(BigInteger.valueOf(255));
+                assertEquals(BigInteger.valueOf(255), negReloaded.getSerial());
+            } finally {
+                negReloaded.free();
+            }
+
+            /* X.509 v1 certificates omit the [0] EXPLICIT version tag (0xA0).
+             * Verify both high-bit positive and negative serials match JDK. */
+            byte[] v1PosDer = stripV3VersionTag(der);
+            X509Certificate v1PosJdkCert =
+                (X509Certificate)cf.generateCertificate(
+                    new ByteArrayInputStream(v1PosDer));
+            v1PosWolfCert = new WolfSSLX509(v1PosDer);
+            assertEquals(1, v1PosJdkCert.getVersion());
+            assertEquals(expectedSerial, v1PosJdkCert.getSerialNumber());
+            assertEquals(v1PosJdkCert.getSerialNumber(),
+                v1PosWolfCert.getSerialNumber());
+
+            byte[] v1NegDer = stripV3VersionTag(negDer);
+            X509Certificate v1NegJdkCert =
+                (X509Certificate)cf.generateCertificate(
+                    new ByteArrayInputStream(v1NegDer));
+            v1NegWolfCert = new WolfSSLX509(v1NegDer);
+            assertEquals(1, v1NegJdkCert.getVersion());
+            assertEquals(BigInteger.valueOf(-1),
+                v1NegJdkCert.getSerialNumber());
+            assertEquals(v1NegJdkCert.getSerialNumber(),
+                v1NegWolfCert.getSerialNumber());
+
+            /* Freed WolfSSLX509 must return null, not stale cached value */
+            wolfCert.free();
+            assertNull(wolfCert.getSerialNumber());
+            wolfCert = null;
+        } finally {
+            if (v1NegWolfCert != null) {
+                v1NegWolfCert.free();
+            }
+            if (v1PosWolfCert != null) {
+                v1PosWolfCert.free();
+            }
+            if (negWolfCert != null) {
+                negWolfCert.free();
+            }
+            if (wolfCert != null) {
+                wolfCert.free();
+            }
+            name.free();
+            genSmall.free();
+            gen.free();
+        }
+    }
+
+    /* Strip the 5-byte v3 [0] EXPLICIT version TLV (A0 03 02 01 02) from a
+     * DER-encoded 2048-bit RSA cert (2-byte 0x82 SEQUENCE lengths) to form
+     * a parseable X.509 v1 certificate for serial-parsing tests. */
+    private static byte[] stripV3VersionTag(byte[] der) {
+        assertEquals(0x30, der[0] & 0xFF);
+        assertEquals(0x82, der[1] & 0xFF);
+        int certLen = ((der[2] & 0xFF) << 8) | (der[3] & 0xFF);
+        assertEquals(0x30, der[4] & 0xFF);
+        assertEquals(0x82, der[5] & 0xFF);
+        int tbsLen = ((der[6] & 0xFF) << 8) | (der[7] & 0xFF);
+        /* Verify A0 03 02 01 02 starts at offset 8 */
+        assertEquals(0xA0, der[8] & 0xFF);
+        assertEquals(0x03, der[9] & 0xFF);
+
+        byte[] out = new byte[der.length - 5];
+        System.arraycopy(der, 0, out, 0, 8);
+        System.arraycopy(der, 13, out, 8, der.length - 13);
+
+        int newCertLen = certLen - 5;
+        int newTbsLen = tbsLen - 5;
+        out[2] = (byte)((newCertLen >> 8) & 0xFF);
+        out[3] = (byte)(newCertLen & 0xFF);
+        out[6] = (byte)((newTbsLen >> 8) & 0xFF);
+        out[7] = (byte)(newTbsLen & 0xFF);
+        return out;
     }
 
     private byte[] expectedTbs = {

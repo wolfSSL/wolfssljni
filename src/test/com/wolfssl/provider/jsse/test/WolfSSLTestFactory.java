@@ -29,7 +29,6 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -67,6 +66,7 @@ import com.wolfssl.WolfSSLCertificate;
 import com.wolfssl.WolfSSLX509Name;
 import com.wolfssl.WolfSSLException;
 import com.wolfssl.WolfSSLJNIException;
+import com.wolfssl.test.WolfSSLTestCommon;
 
 /**
  * Used to create common classes among test cases
@@ -1311,14 +1311,8 @@ class WolfSSLTestFactory {
     }
 
     /**
-     * Create a ServerSocket from the given factory, listening on all
-     * interfaces.
-     *
-     * For an ephemeral port (0), SO_REUSEADDR is disabled before binding.
-     * With it enabled, the Java default on non-Windows platforms, macOS can
-     * assign a port another process has bound on a specific address such as
-     * 127.0.0.1, so connections to that address reach the other process
-     * instead of this listener.
+     * Create a ServerSocket from the given factory. Delegates to
+     * WolfSSLTestCommon.createServerSocket(ServerSocketFactory, int).
      *
      * @param factory factory to create the socket from
      * @param port port to listen on, 0 for an ephemeral port
@@ -1328,12 +1322,7 @@ class WolfSSLTestFactory {
     protected static ServerSocket createServerSocket(
         ServerSocketFactory factory, int port) throws IOException {
 
-        ServerSocket ss = factory.createServerSocket();
-        if (port == 0) {
-            ss.setReuseAddress(false);
-        }
-        ss.bind(new InetSocketAddress(port));
-        return ss;
+        return WolfSSLTestCommon.createServerSocket(factory, port);
     }
 
     /**

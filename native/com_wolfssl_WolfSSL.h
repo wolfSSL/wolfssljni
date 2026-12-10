@@ -371,6 +371,14 @@ JNIEXPORT void JNICALL Java_com_wolfssl_WolfSSL_nativeFree
 
 /*
  * Class:     com_wolfssl_WolfSSL
+ * Method:    getCTC_SERIAL_SIZE
+ * Signature: ()I
+ */
+JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSL_getCTC_1SERIAL_1SIZE
+  (JNIEnv *, jclass);
+
+/*
+ * Class:     com_wolfssl_WolfSSL
  * Method:    getNID_surname
  * Signature: ()I
  */

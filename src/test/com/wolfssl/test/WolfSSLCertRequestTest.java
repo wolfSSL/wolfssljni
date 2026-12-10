@@ -242,6 +242,64 @@ public class WolfSSLCertRequestTest {
         req.free();
     }
 
+    @Test
+    public void testAddExtensionBasicConstraintsPathLen()
+        throws WolfSSLException, WolfSSLJNIException, IOException,
+               CertificateException {
+
+        Assume.assumeTrue(WolfSSL.certReqEnabled());
+        Assume.assumeTrue(WolfSSL.RsaEnabled());
+        Assume.assumeTrue(WolfSSL.FileSystemEnabled());
+
+        /* Sign a CSR with CA=true, pathLen=2 and verify the BasicConstraints
+         * DER sequence:
+         * 30 06 (SEQ) 01 01 FF (BOOLEAN TRUE) 02 01 02 (INT 2).
+         * Pre-PR #11030 wolfSSL omits the pathLen INTEGER in CSRs
+         * (04 05 30 03 01 01 FF), in which case skip via Assume. */
+        WolfSSLCertRequest pathLenReq = new WolfSSLCertRequest();
+        WolfSSLX509Name subjectName = GenerateTestSubjectName();
+        try {
+            assertNotNull(pathLenReq);
+            assertNotNull(subjectName);
+            pathLenReq.setSubjectName(subjectName);
+            pathLenReq.setPublicKey(cliKeyPubDer, WolfSSL.RSAk,
+                WolfSSL.SSL_FILETYPE_ASN1);
+            try {
+                pathLenReq.addExtension(WolfSSL.NID_basic_constraints,
+                    true, 2, true);
+            } catch (WolfSSLException e) {
+                if (isNotCompiledIn(e)) {
+                    Assume.assumeNoException(
+                        "basicConstraints pathLen not compiled in", e);
+                }
+                throw e;
+            }
+            pathLenReq.signRequest(cliKeyDer, WolfSSL.RSAk,
+                WolfSSL.SSL_FILETYPE_ASN1, "SHA256");
+            byte[] derCsr = pathLenReq.getDer();
+            assertNotNull(derCsr);
+
+            if ((WolfSSL.getLibVersionHex() < 0x05009004) &&
+                containsByteSubArray(derCsr, new byte[] {
+                    0x04, 0x05, 0x30, 0x03, 0x01, 0x01, (byte)0xFF
+                })) {
+                Assume.assumeTrue(
+                    "wolfSSL < 5.9.4 does not encode CSR basicConstraints " +
+                    "pathLen", false);
+            }
+
+            assertTrue("BasicConstraints pathLen=2 not found in CSR DER",
+                containsByteSubArray(derCsr, new byte[] {
+                    0x30, 0x06, 0x01, 0x01, (byte)0xFF, 0x02, 0x01, 0x02
+                }));
+        } finally {
+            if (subjectName != null) {
+                subjectName.free();
+            }
+            pathLenReq.free();
+        }
+    }
+
     /* Internal helper method, search haystack for needle byte sequence */
     private boolean containsByteSubArray(byte[] haystack, byte[] needle) {
 

@@ -67,6 +67,9 @@ public class WolfSSLX509 extends X509Certificate {
     /** Inner WolfSSLCertificate object */
     private WolfSSLCertificate cert = null;
 
+    /** Cached serial number, immutable for the lifetime of this cert */
+    private transient volatile BigInteger serialNumber = null;
+
     /** Certificate extension OID values */
     private String[] extensionOid = {
         "2.5.29.15", /* key usage */
@@ -173,13 +176,21 @@ public class WolfSSLX509 extends X509Certificate {
     @Override
     public BigInteger getSerialNumber() {
 
+        BigInteger sn;
+
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getSerialNumber()");
 
         if (this.cert == null) {
             return null;
         }
-        return this.cert.getSerial();
+
+        sn = this.serialNumber;
+        if (sn == null) {
+            sn = this.cert.getSerial();
+            this.serialNumber = sn;
+        }
+        return sn;
     }
 
     @SuppressWarnings("deprecation")
@@ -575,6 +586,7 @@ public class WolfSSLX509 extends X509Certificate {
                 this.cert.free();
                 this.cert = null;
             }
+            this.serialNumber = null;
         } catch (IllegalStateException e) {
             /* was already free'd */
         }
