@@ -22,8 +22,15 @@
 package com.wolfssl.provider.jsse;
 
 import com.wolfssl.WolfSSL;
+import java.math.BigInteger;
+import java.security.KeyFactory;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
+import java.security.PublicKey;
+import java.security.interfaces.ECPublicKey;
+import java.security.interfaces.RSAPublicKey;
+import java.security.spec.ECParameterSpec;
+import java.security.spec.X509EncodedKeySpec;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateEncodingException;
 import java.security.cert.X509Certificate;
@@ -385,6 +392,137 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
     }
 
     /**
+     * Check whether a certificate is a trust anchor loaded by this
+     * TrustManager (present in this.store and either a CA cert or allowed via
+     * trustPeerCertEnabled(), matching CertManagerLoadCAKeyStore()). Per
+     * java.security, jdk.tls.disabledAlgorithms restrictions do not apply to
+     * trust anchors.
+     *
+     * @param cert certificate to check
+     *
+     * @return true if cert is a trusted entry in this.store, false otherwise
+     */
+    private boolean isTrustAnchor(X509Certificate cert) {
+
+        if (cert == null || this.store == null) {
+            return false;
+        }
+
+        if (cert.getBasicConstraints() < 0 && !WolfSSL.trustPeerCertEnabled()) {
+            return false;
+        }
+
+        try {
+            return (this.store.getCertificateAlias(cert) != null);
+        } catch (KeyStoreException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Enforce minimum RSA and EC key sizes from jdk.tls.disabledAlgorithms on
+     * a certificate. Trust anchors in this TrustManager's KeyStore are exempt.
+     *
+     * RSA keySize applies to RSAPublicKey (modulus bit length). EC keySize
+     * applies to ECPublicKey (curve field size, matching native wolfSSL
+     * minEccKeySz) and does not apply to EdDSA keys.
+     *
+     * @param cert certificate to check
+     * @param minRsaBits minimum RSA key size in bits, or 0 for no limit
+     * @param minEccBits minimum EC key size in bits, or 0 for no limit
+     *
+     * @throws CertificateException if the certificate public key is smaller
+     *         than the configured minimum
+     */
+    private void checkCertKeySize(X509Certificate cert,
+        int minRsaBits, int minEccBits) throws CertificateException {
+
+        int keySize = -1;
+        int minBits = 0;
+        PublicKey pubKey = null;
+        String keyAlg = null;
+        final String algLabel;
+        byte[] encodedKey = null;
+        BigInteger modulus = null;
+        ECParameterSpec ecParams = null;
+
+        if (cert == null || (minRsaBits <= 0 && minEccBits <= 0)) {
+            return;
+        }
+
+        pubKey = cert.getPublicKey();
+        if (pubKey == null) {
+            if (!isTrustAnchor(cert)) {
+                throw new CertificateException(
+                    "Unable to determine cert public key for key size check");
+            }
+            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                () -> "Skipping key size check on trust anchor: null pub key");
+            return;
+        }
+
+        keyAlg = pubKey.getAlgorithm();
+        if ((minRsaBits > 0) && ((pubKey instanceof RSAPublicKey) ||
+            "RSA".equalsIgnoreCase(keyAlg) ||
+            "RSASSA-PSS".equalsIgnoreCase(keyAlg))) {
+            algLabel = "RSA";
+            minBits = minRsaBits;
+        }
+        else if ((minEccBits > 0) && ((pubKey instanceof ECPublicKey) ||
+            "EC".equalsIgnoreCase(keyAlg))) {
+            algLabel = "EC";
+            minBits = minEccBits;
+        }
+        else {
+            return;
+        }
+
+        /* Decode opaque RSA/EC keys via KeyFactory so key size can be read */
+        if (("RSA".equals(algLabel) && !(pubKey instanceof RSAPublicKey)) ||
+            ("EC".equals(algLabel) && !(pubKey instanceof ECPublicKey))) {
+            encodedKey = pubKey.getEncoded();
+            if (encodedKey != null) {
+                try {
+                    pubKey = KeyFactory.getInstance(keyAlg).generatePublic(
+                        new X509EncodedKeySpec(encodedKey));
+                } catch (Exception e) {
+                    /* Handled by fail-closed check below */
+                }
+            }
+        }
+
+        if ("RSA".equals(algLabel) && (pubKey instanceof RSAPublicKey)) {
+            modulus = ((RSAPublicKey)pubKey).getModulus();
+            if (modulus != null) {
+                keySize = modulus.bitLength();
+            }
+        }
+        else if ("EC".equals(algLabel) && (pubKey instanceof ECPublicKey)) {
+            ecParams = ((ECPublicKey)pubKey).getParams();
+            if (ecParams != null) {
+                keySize = ecParams.getCurve().getField().getFieldSize();
+            }
+        }
+
+        if (keySize < 0) {
+            if (!isTrustAnchor(cert)) {
+                throw new CertificateException(
+                    "Unable to determine cert " + algLabel + " key size");
+            }
+            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                () -> "Skipping " + algLabel + " key size check on trust " +
+                "anchor: unable to determine key size");
+            return;
+        }
+
+        if ((keySize < minBits) && !isTrustAnchor(cert)) {
+            throw new CertificateException("Certificate " + algLabel +
+                " key size (" + keySize + " bits) is less than minimum " +
+                "allowed (" + minBits + " bits)");
+        }
+    }
+
+    /**
      * Verify cert chain using WolfSSLCertManager.
      * Do all loading and verification in one function to avoid holding native
      * resources at the object/class level.
@@ -402,15 +540,32 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
         throws CertificateException {
 
         int ret;
+        int minRsaBits = 0;
+        int minEccBits = 0;
         WolfSSLCertManager cm = null;
         final X509Certificate[] sortedCerts;
 
         X509Certificate rootCA = null;
         List<X509Certificate> fullChain = null;
+        CertificateException skippedKeySizeEx = null;
+        X509Certificate skippedKeySizeCert = null;
 
         if (certs == null || certs.length == 0 ||
             type == null || type.length() == 0) {
             throw new CertificateException();
+        }
+
+        /* Read key size limits from jdk.tls.disabledAlgorithms. Applies to
+         * direct TrustManager calls and handshake fallback verification when
+         * native verification fails (when native passes, it uses the limits
+         * set at SSLContext init time). */
+        try {
+            minRsaBits = WolfSSLUtil.getDisabledAlgorithmsKeySizeLimit("RSA");
+            minEccBits = WolfSSLUtil.getDisabledAlgorithmsKeySizeLimit("EC");
+        } catch (WolfSSLException | NumberFormatException e) {
+            throw new CertificateException(
+                "Failed to read key size limits from " +
+                "jdk.tls.disabledAlgorithms", e);
         }
 
         /* create new WolfSSLCertManager */
@@ -530,17 +685,27 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
                     (keyUsage == null || (keyUsage.length > 5 && keyUsage[5]));
 
                 if (!mayIssue && WolfSSL.trustPeerCertEnabled()) {
-                    try {
-                        String alias =
-                            this.store.getCertificateAlias(sortedCerts[tmpI]);
-                        mayIssue = (alias != null);
-                    } catch (KeyStoreException e) {
-                        /* not a trusted entry */
-                    }
+                    mayIssue = isTrustAnchor(sortedCerts[tmpI]);
                 }
                 if (!mayIssue) {
                     throw new CertificateException("Intermediate chain cert " +
                         "is not a CA, not allowed to sign certificates");
+                }
+
+                /* Enforce minimum key size on intermediate before trusting.
+                 * Non-CA chain certs were already rejected or exempted as
+                 * KeyStore trust anchors by the mayIssue check above. */
+                try {
+                    checkCertKeySize(sortedCerts[tmpI], minRsaBits, minEccBits);
+                } catch (CertificateException e) {
+                    if (skippedKeySizeEx == null) {
+                        skippedKeySizeEx = e;
+                        skippedKeySizeCert = sortedCerts[tmpI];
+                    }
+                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                        () -> "Skipping intermediate CA due to key size " +
+                        "limit: " + e.getMessage());
+                    continue;
                 }
 
                 /* Load chain cert as trusted CA */
@@ -569,6 +734,8 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
             WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
                 () -> "Verifying peer certificate: " +
                 sortedCerts[0].getSubjectX500Principal().getName());
+
+            checkCertKeySize(sortedCerts[0], minRsaBits, minEccBits);
 
             byte[] peer = sortedCerts[0].getEncoded();
             if (peer == null) {
@@ -602,6 +769,31 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
                 if (ret != WolfSSL.SSL_SUCCESS) {
                     WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
                         () -> "Failed to verify peer certificate");
+                    if (skippedKeySizeEx != null) {
+                        boolean isDirectIssuer = false;
+                        if (skippedKeySizeCert.getSubjectX500Principal().equals(
+                            sortedCerts[0].getIssuerX500Principal())) {
+                            try {
+                                sortedCerts[0].verify(
+                                    skippedKeySizeCert.getPublicKey());
+                                isDirectIssuer = true;
+                            } catch (Exception e) {
+                                /* Skipped cert did not sign peer, fall back
+                                 * to neutral note message below */
+                            }
+                        }
+                        if (isDirectIssuer) {
+                            throw new CertificateException(
+                                "Failed to verify peer certificate: " +
+                                skippedKeySizeEx.getMessage(),
+                                skippedKeySizeEx);
+                        }
+                        throw new CertificateException(
+                            "Failed to verify peer certificate (note: " +
+                            "intermediate CA skipped due to key size: " +
+                            skippedKeySizeEx.getMessage() + ")",
+                            skippedKeySizeEx);
+                    }
                     throw new CertificateException(
                         "Failed to verify peer certificate");
                 }
