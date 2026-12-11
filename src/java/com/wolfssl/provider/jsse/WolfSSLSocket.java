@@ -2801,9 +2801,18 @@ public class WolfSSLSocket extends SSLSocket {
                         ret = current.read(buf, 0, sz);
                         if (ret == -1) {
                             /* no data available, end of stream reached */
-                            return 0;
+                            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                                () -> "end of stream on Socket InputStream");
+                            return WolfSSL.WOLFSSL_CBIO_ERR_CONN_CLOSE;
                         }
                     } catch (SocketException se) {
+                        String msg = se.getMessage();
+                        /* JDK rethrows a peer reset on every later read */
+                        if ((msg != null) && msg.contains("Connection reset")) {
+                            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                                () -> "peer reset on Socket InputStream");
+                            return WolfSSL.WOLFSSL_CBIO_ERR_CONN_RST;
+                        }
                         return WolfSSL.WOLFSSL_CBIO_ERR_WANT_READ;
                     }
                 }
