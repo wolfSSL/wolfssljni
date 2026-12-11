@@ -79,6 +79,7 @@ infer --fail-on-issue run -- javac \
     src/java/com/wolfssl/WolfCryptEccKey.java \
     src/java/com/wolfssl/WolfCryptRSA.java \
     src/java/com/wolfssl/provider/jsse/WolfSSLAuthStore.java \
+    src/java/com/wolfssl/provider/jsse/WolfSSLCADistrustPolicy.java \
     src/java/com/wolfssl/provider/jsse/WolfSSLContext.java \
     src/java/com/wolfssl/provider/jsse/WolfSSLCustomUser.java \
     src/java/com/wolfssl/provider/jsse/WolfSSLEngine.java \

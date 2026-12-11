@@ -553,6 +553,7 @@ Support is included for the following pre-existing Java Security properties.
 | --- | --- | --- | --- |
 | keystore.type | JKS | String | Specifies the default KeyStore type |
 | jdk.tls.disabledAlgorithms | | String | Disables algorithms, TLS protocol versions, and key lengths |
+| jdk.security.caDistrustPolicies | JDK `java.security` | String | Distrusts TLS server certificates issued after a cutoff date and anchored by specified legacy root CAs |
 
 **keystore.type (String)** - Specifies the default KeyStore type. This defaults
 to JKS, but could be set to something else if desired.
@@ -565,6 +566,32 @@ minimum RSA/ECC/DH key sizes. An example of potential use:
 
 ```
 jdk.tls.disabledAlgorithms=SSLv3, TLSv1.1, DH keySize < 1024, EC keySize < 224, RSA keySize < 1024
+```
+
+**jdk.security.caDistrustPolicies (String)** - Comma-separated list of CA
+distrust policies enforced on TLS server certificate chains (not client certs).
+Supported policies are `SYMANTEC_TLS` (cutoff 2019-04-16 UTC, with Apple IST
+SubCA exemptions until 2019-12-31 UTC), `ENTRUST_TLS` (cutoff 2024-11-11 UTC,
+including AffirmTrust roots), `CAMERFIRMA_TLS` (cutoff 2025-04-15 UTC, 3 roots),
+and `CHUNGHWA_TLS` (cutoff 2026-03-17 UTC). Policy names are case-sensitive and
+unknown values are ignored.
+
+Most current JDK `java.security` files enable these policies by default, so
+wolfJSSE enforces them automatically when present. Android does not ship a
+`java.security` file, so enforcement is off unless the application sets the
+property. Unlike the JDK (which reads the property once at startup), wolfJSSE
+checks it dynamically. Enforcement applies only when using wolfJSSE's
+`X509TrustManager` (custom `X509TrustManager` implementations are not affected),
+requires wolfSSL built with `WOLFSSL_ALWAYS_VERIFY_CB` (enabled by default with
+`--enable-jni`), and does not re-check resumed TLS sessions. When active
+policies match anchors in the truststore (which is true by default with stock
+JDK `java.security` and `cacerts`), servers that send an incomplete certificate
+chain (omitting required intermediates) are rejected because the trust anchor
+cannot be determined. Setting `jdk.security.caDistrustPolicies` to an empty
+value disables enforcement. An example of potential use:
+
+```
+jdk.security.caDistrustPolicies=SYMANTEC_TLS, ENTRUST_TLS, CAMERFIRMA_TLS, CHUNGHWA_TLS
 ```
 
 #### wolfSSL JNI/JSSE Specific Security Properties

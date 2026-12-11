@@ -27,6 +27,7 @@ import org.junit.runners.Suite;
 @RunWith(Suite.class)
 @Suite.SuiteClasses({
     WolfSSLTrustX509Test.class,
+    WolfSSLCADistrustPolicyTest.class,
     WolfSSLContextTest.class,
     WolfSSLEngineTest.class,
     WolfSSLEngineMemoryLeakTest.class,
