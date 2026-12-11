@@ -1659,6 +1659,166 @@ public class WolfSSLSocketTest {
     }
 
     @Test
+    public void testPreConsumedSocketPeerReset() throws Exception {
+        runPreConsumedSocketPeerDisconnect(true);
+    }
+
+    @Test
+    public void testPreConsumedSocketPeerClose() throws Exception {
+        runPreConsumedSocketPeerDisconnect(false);
+    }
+
+    private void runPreConsumedSocketPeerDisconnect(boolean reset)
+        throws Exception {
+
+        this.ctx = tf.createSSLContext("TLS", ctxProvider);
+        ServerSocket serverSock = WolfSSLTestFactory.createServerSocket(0);
+        Socket cs = new Socket(InetAddress.getLoopbackAddress(),
+            serverSock.getLocalPort());
+        final Socket server = serverSock.accept();
+        final CountDownLatch consumedLatch = new CountDownLatch(1);
+
+        /* Handshake record header for a body that never arrives */
+        cs.getOutputStream().write(new byte[] {0x16, 0x03, 0x03, 0x00, 0x64});
+        cs.getOutputStream().flush();
+
+        /* Daemon thread, so a spinning handshake can't block JVM exit */
+        ExecutorService es = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r);
+            t.setDaemon(true);
+            return t;
+        });
+        Future<Void> serverFuture = es.submit(new Callable<Void>() {
+            @Override
+            public Void call() throws Exception {
+                byte[] tmp = new byte[5];
+                int n = server.getInputStream().read(tmp);
+                consumedLatch.countDown();
+
+                SSLSocket ss = (SSLSocket)(
+                    (WolfSSLSocketFactory)ctx.getSocketFactory())
+                    .createSocket(server, new ByteArrayInputStream(tmp, 0, n),
+                        true);
+                try {
+                    ss.startHandshake();
+                } finally {
+                    ss.close();
+                }
+                return null;
+            }
+        });
+
+        try {
+            assertTrue("server did not read record header",
+                consumedLatch.await(10, TimeUnit.SECONDS));
+            if (reset) {
+                cs.setSoLinger(true, 0);
+            }
+            cs.close();
+
+            serverFuture.get(10, TimeUnit.SECONDS);
+            fail("server handshake succeeded after peer disconnect");
+
+        } catch (ExecutionException e) {
+            /* SOCKET_ERROR_E ties the failure to the peer disconnect */
+            Throwable cause = e.getCause();
+            String msg = String.valueOf(cause.getMessage());
+            assertTrue("unexpected exception: " + cause,
+                (cause instanceof SSLHandshakeException) &&
+                msg.contains("error code: " + WolfSSL.SOCKET_ERROR_E + ","));
+
+        } catch (TimeoutException e) {
+            fail("server handshake did not return after peer " +
+                (reset ? "reset" : "close"));
+
+        } finally {
+            es.shutdownNow();
+            cs.close();
+            server.close();
+            serverSock.close();
+        }
+    }
+
+    @Test
+    public void testPreConsumedSocketReadPeerReset() throws Exception {
+        runPreConsumedSocketReadPeerDisconnect(true);
+    }
+
+    @Test
+    public void testPreConsumedSocketReadPeerClose() throws Exception {
+        runPreConsumedSocketReadPeerDisconnect(false);
+    }
+
+    private void runPreConsumedSocketReadPeerDisconnect(boolean reset)
+        throws Exception {
+
+        SSLSocket cssl = null;
+        this.ctx = tf.createSSLContext("TLS", ctxProvider);
+        ServerSocket serverSock = WolfSSLTestFactory.createServerSocket(0);
+        Socket cs = new Socket(InetAddress.getLoopbackAddress(),
+            serverSock.getLocalPort());
+        final Socket server = serverSock.accept();
+        final CountDownLatch handshakeLatch = new CountDownLatch(1);
+
+        /* Daemon thread, so a spinning read can't block JVM exit */
+        ExecutorService es = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r);
+            t.setDaemon(true);
+            return t;
+        });
+        Future<Integer> serverFuture = es.submit(new Callable<Integer>() {
+            @Override
+            public Integer call() throws Exception {
+                byte[] tmp = new byte[5];
+                int n = server.getInputStream().read(tmp);
+
+                SSLSocket ss = (SSLSocket)(
+                    (WolfSSLSocketFactory)ctx.getSocketFactory())
+                    .createSocket(server, new ByteArrayInputStream(tmp, 0, n),
+                        true);
+                try {
+                    ss.startHandshake();
+                    handshakeLatch.countDown();
+                    return ss.getInputStream().read();
+                } finally {
+                    ss.close();
+                }
+            }
+        });
+
+        try {
+            /* Layer TLS over cs so cs can be closed without close_notify */
+            cssl = (SSLSocket)ctx.getSocketFactory().createSocket(cs,
+                "localhost", cs.getPort(), false);
+            cssl.startHandshake();
+            assertTrue("server handshake did not complete",
+                handshakeLatch.await(10, TimeUnit.SECONDS));
+            if (reset) {
+                cs.setSoLinger(true, 0);
+                cs.close();
+            } else {
+                cs.shutdownOutput();
+            }
+
+            assertEquals("server read did not return end of stream", -1,
+                (int)serverFuture.get(10, TimeUnit.SECONDS));
+
+        } catch (TimeoutException e) {
+            fail("server read did not return after peer " +
+                (reset ? "reset" : "close"));
+
+        } finally {
+            es.shutdownNow();
+            cs.close();
+            if (cssl != null) {
+                cssl.close();
+            }
+            server.close();
+            serverSock.close();
+        }
+    }
+
+    @Test
     public void testCreateSocketNullHost() throws Exception {
 
         /* create new CTX */
