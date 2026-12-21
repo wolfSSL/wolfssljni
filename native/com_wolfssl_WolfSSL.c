@@ -476,6 +476,177 @@ void throwWolfSSLException(JNIEnv* jenv, const char* msg)
     (*jenv)->ThrowNew(jenv, excClass, msg);
 }
 
+#if defined(HAVE_FIPS) && defined(HAVE_FIPS_VERSION) && \
+    (HAVE_FIPS_VERSION >= 5) && !defined(WOLFSSL_FIPS_DEV_NO_POST)
+
+/* FIPS CASTs run by init(), gated by FIPS version macro guards. DoCAST() marks
+ * a CAST PROCESSING before checking that it is compiled in, so running one
+ * that is not would leave it PROCESSING. */
+static const int fipsCasts[] = {
+#if (!defined(NO_AES) && !defined(NO_AES_CBC)) || ((HAVE_FIPS_VERSION >= 6) && \
+    (defined(WOLFSSL_AES_COUNTER) || defined(WOLFSSL_AES_OFB)))
+    FIPS_CAST_AES_CBC,
+#endif
+#ifdef HAVE_AESGCM
+    FIPS_CAST_AES_GCM,
+#endif
+#ifndef NO_SHA
+    FIPS_CAST_HMAC_SHA1,
+#endif
+    FIPS_CAST_HMAC_SHA2_256,
+#ifdef WOLFSSL_SHA512
+    FIPS_CAST_HMAC_SHA2_512,
+#endif
+#ifdef WOLFSSL_SHA3
+    FIPS_CAST_HMAC_SHA3_256,
+#endif
+#if defined(HAVE_HASHDRBG) || \
+    ((HAVE_FIPS_VERSION >= 6) && defined(CUSTOM_RAND_GENERATE_BLOCK))
+    FIPS_CAST_DRBG,
+#endif
+#ifndef NO_RSA
+    FIPS_CAST_RSA_SIGN_PKCS1v15,
+#endif
+#if defined(HAVE_ECC_CDH) && defined(HAVE_ECC_CDH_CAST) && \
+    ((HAVE_FIPS_VERSION == 5) || defined(HAVE_ECC))
+    FIPS_CAST_ECC_CDH,
+#endif
+#ifdef HAVE_ECC_DHE
+    FIPS_CAST_ECC_PRIMITIVE_Z,
+#endif
+#if defined(HAVE_ECC) && ((HAVE_FIPS_VERSION == 5) || \
+    (defined(HAVE_ECC_SIGN) && defined(HAVE_ECC_VERIFY)))
+    FIPS_CAST_ECDSA,
+#endif
+#ifndef NO_DH
+    FIPS_CAST_DH_PRIMITIVE_Z,
+#endif
+#if defined(WOLFSSL_HAVE_PRF) && \
+    ((HAVE_FIPS_VERSION == 5) || !defined(WOLFSSL_NO_TLS12))
+    FIPS_CAST_KDF_TLS12,
+#endif
+#if defined(WOLFSSL_TLS13) && \
+    (((HAVE_FIPS_VERSION == 5) && defined(WOLFSSL_HAVE_PRF)) || \
+     ((HAVE_FIPS_VERSION >= 6) && defined(HAVE_HKDF) && !defined(NO_HMAC)))
+    FIPS_CAST_KDF_TLS13,
+#endif
+#ifdef WOLFSSL_WOLFSSH
+    FIPS_CAST_KDF_SSH,
+#endif
+#if (HAVE_FIPS_VERSION >= 6)
+    #ifdef WC_SRTP_KDF
+        FIPS_CAST_KDF_SRTP,
+    #endif
+    #ifdef HAVE_ED25519
+        FIPS_CAST_ED25519,
+    #endif
+    #ifdef HAVE_ED448
+        FIPS_CAST_ED448,
+    #endif
+    #ifdef HAVE_PBKDF2
+        FIPS_CAST_PBKDF2,
+    #endif
+#endif
+/* v7+ CAST IDs were added over several wolfSSL releases */
+#if (HAVE_FIPS_VERSION >= 7) && defined(LIBWOLFSSL_VERSION_HEX)
+    #if (LIBWOLFSSL_VERSION_HEX >= 0x05008000) && !defined(NO_AES) && \
+        defined(HAVE_AES_ECB)
+        FIPS_CAST_AES_ECB,
+    #endif
+    #if (LIBWOLFSSL_VERSION_HEX >= 0x05009002)
+        #if defined(HAVE_HASHDRBG) && defined(WOLFSSL_DRBG_SHA512)
+            FIPS_CAST_DRBG_SHA512,
+        #endif
+        #ifdef WOLFSSL_HAVE_MLKEM
+            FIPS_CAST_ML_KEM,
+        #endif
+        #ifdef HAVE_DILITHIUM
+            FIPS_CAST_ML_DSA,
+        #endif
+        #ifdef WOLFSSL_HAVE_LMS
+            FIPS_CAST_LMS,
+        #endif
+        #ifdef WOLFSSL_HAVE_XMSS
+            FIPS_CAST_XMSS,
+        #endif
+        #ifdef WOLFSSL_HAVE_SLHDSA
+            FIPS_CAST_SLH_DSA,
+        #endif
+    #endif
+    #if (LIBWOLFSSL_VERSION_HEX >= 0x05009004)
+        #if !defined(NO_AES) && defined(WOLFSSL_CMAC)
+            FIPS_CAST_AES_CMAC,
+        #endif
+        #if defined(WOLFSSL_SHAKE128) || defined(WOLFSSL_SHAKE256)
+            FIPS_CAST_SHAKE,
+        #endif
+        #if !defined(NO_AES) && defined(HAVE_AES_KEYWRAP) && \
+            defined(WOLFSSL_AES_256)
+            FIPS_CAST_AES_KW,
+        #endif
+    #endif
+#endif
+};
+
+#ifdef WOLFSSLJNI_FIPS_CAST_COUNT_CHECK
+/* Build check enabled in CI: fail the build if the FIPS module has more CASTs
+ * than fipsCasts[] was written for, so new CASTs are added above. Not on by
+ * default, since FIPS Ready releases may add CASTs and older wolfssljni
+ * releases should still build against them. FIPS_CAST_COUNT is 15 for FIPS v5,
+ * 19 for v6 and FIPS Ready before 5.8.0, 20 for FIPS Ready 5.8.0 to 5.9.0, 26
+ * for 5.9.2 and 29 for 5.9.4. */
+#if (HAVE_FIPS_VERSION >= 7) && (LIBWOLFSSL_VERSION_HEX >= 0x05009004)
+    #define WOLFSSLJNI_FIPS_CASTS_KNOWN 29
+#elif (HAVE_FIPS_VERSION >= 7) && (LIBWOLFSSL_VERSION_HEX >= 0x05009002)
+    #define WOLFSSLJNI_FIPS_CASTS_KNOWN 26
+#elif (HAVE_FIPS_VERSION >= 7) && (LIBWOLFSSL_VERSION_HEX >= 0x05008000)
+    #define WOLFSSLJNI_FIPS_CASTS_KNOWN 20
+#elif (HAVE_FIPS_VERSION >= 6)
+    #define WOLFSSLJNI_FIPS_CASTS_KNOWN 19
+#else
+    #define WOLFSSLJNI_FIPS_CASTS_KNOWN 15
+#endif
+/* FIPS_CAST_COUNT is an enum value, so it can't be compared with #if */
+typedef char fipsCasts_missing_new_FIPS_CAST_ids[
+    (FIPS_CAST_COUNT <= WOLFSSLJNI_FIPS_CASTS_KNOWN) ? 1 : -1];
+#endif /* WOLFSSLJNI_FIPS_CAST_COUNT_CHECK */
+
+/* Run FIPS CASTs in fipsCasts[] that have not been run yet.
+ *
+ * wc_RunCast_fips() runs a CAST again even if it has passed, and the CAST is
+ * PROCESSING while it runs, so another thread using that algorithm at the
+ * same time would fail. With FIPS v5.2.1 the module then enters degraded mode
+ * and returns FIPS_NOT_ALLOWED_E until the process restarts. CASTs that have
+ * passed (for example run by wolfJCE) or that another thread is running now
+ * are skipped.
+ *
+ * Returns 0 on success, non-zero if a CAST fails or has already failed. */
+static int NativeRunFipsCasts(void)
+{
+    int ret = 0;
+    int status;
+    size_t i;
+    size_t numCasts = sizeof(fipsCasts) / sizeof(fipsCasts[0]);
+
+    for (i = 0; (ret == 0) && (i < numCasts); i++) {
+        status = wc_GetCastStatus_fips(fipsCasts[i]);
+        if (status == FIPS_CAST_STATE_INIT) {
+            ret = wc_RunCast_fips(fipsCasts[i]);
+            if (ret != 0) {
+                printf("FIPS CAST %d failed: %d\n", fipsCasts[i], ret);
+            }
+        }
+        else if (status == FIPS_CAST_STATE_FAILURE) {
+            printf("FIPS CAST %d has already failed\n", fipsCasts[i]);
+            ret = -1;
+        }
+    }
+
+    return ret;
+}
+
+#endif /* HAVE_FIPS && HAVE_FIPS_VERSION >= 5 && !DEV_NO_POST */
+
 JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSL_init
   (JNIEnv* jenv, jobject jcl, jint skipFIPSCAST)
 {
@@ -493,144 +664,15 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSL_init
 #endif
 
 #if defined(HAVE_FIPS) && defined(HAVE_FIPS_VERSION) && \
-    (HAVE_FIPS_VERSION >= 6)
-
+    (HAVE_FIPS_VERSION >= 5) && !defined(WOLFSSL_FIPS_DEV_NO_POST)
+    /* Run FIPS 140-3 CASTs early to prevent multi threaded issues later on.
+     * CASTs that have already passed, for example through wolfJCE
+     * (WolfCryptProvider), are not run again. Can be skipped entirely by
+     * setting the "wolfjsse.skipFIPSCAST" Security property to "true". */
     if ((skipFIPSCAST == 0) && (ret == 0)) {
-        ret = wc_RunAllCast_fips();
-        if (ret != 0) {
-            printf("FIPS CASTs failed to run");
-        }
+        ret = NativeRunFipsCasts();
     }
-
-#elif defined(HAVE_FIPS) && defined(HAVE_FIPS_VERSION) && \
-    (HAVE_FIPS_VERSION == 5)
-
-    /* run FIPS 140-3 conditional algorithm self tests early to prevent
-     * multi threaded issues later on. Can be skipped if application has
-     * already run CASTs through another path,
-     * eg. wolfJCE Fips.runAllCast_fips() */
-    if (skipFIPSCAST == 0) {
-    #if !defined(NO_AES) && !defined(NO_AES_CBC)
-        if (ret == 0) {
-            ret = wc_RunCast_fips(FIPS_CAST_AES_CBC);
-            if (ret != 0) {
-                printf("AES-CBC CAST failed");
-            }
-        }
-    #endif
-    #ifdef HAVE_AESGCM
-        if (ret == 0) {
-            ret = wc_RunCast_fips(FIPS_CAST_AES_GCM);
-            if (ret != 0) {
-                printf("AES-GCM CAST failed");
-            }
-        }
-    #endif
-    #ifndef NO_SHA
-        if (ret == 0) {
-            ret = wc_RunCast_fips(FIPS_CAST_HMAC_SHA1);
-            if (ret != 0) {
-                printf("HMAC-SHA1 CAST failed");
-            }
-        }
-    #endif
-        /* the only non-optional CAST */
-        if (ret == 0) {
-            ret = wc_RunCast_fips(FIPS_CAST_HMAC_SHA2_256);
-            if (ret != 0) {
-                printf("HMAC-SHA2-256 CAST failed");
-            }
-        }
-    #ifdef WOLFSSL_SHA512
-        if (ret == 0) {
-            ret = wc_RunCast_fips(FIPS_CAST_HMAC_SHA2_512);
-            if (ret != 0) {
-                printf("HMAC-SHA2-512 CAST failed");
-            }
-        }
-    #endif
-    #ifdef WOLFSSL_SHA3
-        if (ret == 0) {
-            ret = wc_RunCast_fips(FIPS_CAST_HMAC_SHA3_256);
-            if (ret != 0) {
-                printf("HMAC-SHA3-256 CAST failed");
-            }
-        }
-    #endif
-    #ifdef HAVE_HASHDRBG
-        if (ret == 0) {
-            ret = wc_RunCast_fips(FIPS_CAST_DRBG);
-            if (ret != 0) {
-                printf("Hash_DRBG CAST failed");
-            }
-        }
-    #endif
-    #ifndef NO_RSA
-        if (ret == 0) {
-            ret = wc_RunCast_fips(FIPS_CAST_RSA_SIGN_PKCS1v15);
-            if (ret != 0) {
-                printf("RSA sign CAST failed");
-            }
-        }
-    #endif
-    #if defined(HAVE_ECC_CDH) && defined(HAVE_ECC_CDH_CAST)
-        if (ret == 0) {
-            ret = wc_RunCast_fips(FIPS_CAST_ECC_CDH);
-            if (ret != 0) {
-                printf("ECC CDH CAST failed");
-            }
-        }
-    #endif
-    #ifdef HAVE_ECC_DHE
-        if (ret == 0) {
-            ret = wc_RunCast_fips(FIPS_CAST_ECC_PRIMITIVE_Z);
-            if (ret != 0) {
-                printf("ECC Primitive Z CAST failed");
-            }
-        }
-    #endif
-    #ifdef HAVE_ECC
-        if (ret == 0) {
-            ret = wc_RunCast_fips(FIPS_CAST_ECDSA);
-            if (ret != 0) {
-                printf("ECDSA CAST failed");
-            }
-        }
-    #endif
-    #ifndef NO_DH
-        if (ret == 0) {
-            ret = wc_RunCast_fips(FIPS_CAST_DH_PRIMITIVE_Z);
-            if (ret != 0) {
-                printf("DH Primitive Z CAST failed");
-            }
-        }
-    #endif
-    #ifdef WOLFSSL_HAVE_PRF
-        if (ret == 0) {
-            ret = wc_RunCast_fips(FIPS_CAST_KDF_TLS12);
-            if (ret != 0) {
-                printf("KDF TLSv1.2 CAST failed");
-            }
-        }
-    #endif
-    #if defined(WOLFSSL_HAVE_PRF) && defined(WOLFSSL_TLS13)
-        if (ret == 0) {
-            ret = wc_RunCast_fips(FIPS_CAST_KDF_TLS13);
-            if (ret != 0) {
-                printf("KDF TLSv1.3 CAST failed");
-            }
-        }
-    #endif
-    #ifdef WOLFSSL_WOLFSSH
-        if (ret == 0) {
-            ret = wc_RunCast_fips(FIPS_CAST_KDF_SSH);
-            if (ret != 0) {
-                printf("KDF SSHv2.0 CAST failed");
-            }
-        }
-    #endif
-    } /* skipFIPSCAST */
-#endif /* HAVE_FIPS && HAVE_FIPS_VERSION == 5 */
+#endif /* HAVE_FIPS && HAVE_FIPS_VERSION >= 5 && !DEV_NO_POST */
 
     if (ret == 0) {
         ret = (int)wolfSSL_Init();

@@ -170,20 +170,19 @@ Both examples support various command-line options that can be viewed with the -
 ## DualProviderFIPSTest.java
 
 This example tests using both WolfCryptProvider (wolfJCE) and WolfSSLProvider
-(wolfJSSE) together with wolfCrypt FIPS or FIPS Ready. It verifies that the
-`wolfjsse.skipFIPSCAST` Security property works correctly to prevent duplicate
-FIPS CAST (Conditional Algorithm Self Test) execution when both providers are
-used in the same application.
+(wolfJSSE) together with wolfCrypt FIPS or FIPS Ready. It verifies that
+wolfJSSE does not run FIPS CASTs (Conditional Algorithm Self Tests) again that
+wolfJCE has already run, when both providers are used in the same application.
 
-When both providers are used together with FIPS, both independently try to run
-all CASTs during initialization. If this happens concurrently on different
-threads, it can cause `FIPS_NOT_ALLOWED_E` errors. The recommended workflow
-to avoid this is:
+When both providers are used together with FIPS, both can run CASTs during
+initialization. wolfJSSE only runs CASTs that have not been run yet, but
+wolfJCE re-runs all CASTs, including ones that have already passed, which can
+cause `FIPS_NOT_ALLOWED_E` errors if other threads use wolfCrypt at the same
+time.
+The recommended workflow is:
 
 1. Run CASTs once via wolfJCE `Fips.runAllCast_fips()`
-2. Set `wolfjsse.skipFIPSCAST=true` via `Security.setProperty()` or in the
-   `java.security` configuration file
-3. Register both `WolfCryptProvider` and `WolfSSLProvider`
+2. Register both `WolfCryptProvider` and `WolfSSLProvider`
 
 This example is **not** compiled by `ant examples` because it depends on
 wolfcrypt-jni (wolfJCE) JARs which are not part of this repository. It is

@@ -698,13 +698,15 @@ public class WolfSSL {
     /**
      * Initializes the wolfSSL library for use.
      *
+     * When using wolfCrypt FIPS 140-3, init runs the FIPS CASTs early to avoid
+     * threading issues from CASTs running while other threads use wolfCrypt.
+     * Each CAST is only run if it has not been run yet, so CASTs already run
+     * through another path, for example wolfJCE (WolfCryptProvider) or
+     * wolfJCE's Fips.runAllCast_fips(), are not run again.
+     *
      * If the Security property "wolfjsse.skipFIPSCAST" is set to "true",
-     * FIPS CAST (Conditional Algorithm Self Tests) will be skipped
-     * from explicitly being run during initialization. This can be useful
-     * when using both WolfSSLProvider (wolfJSSE) and WolfCryptProvider
-     * (wolfJCE) together, where CASTs can be run once through wolfJCE's
-     * Fips.runAllCast_fips() to avoid potential threading issues from
-     * concurrent CAST execution.
+     * FIPS CASTs will not be run during initialization at all. The wolfCrypt
+     * FIPS module still runs each CAST before the first use of each algo.
      *
      * This property can be set programmatically via
      * {@code Security.setProperty("wolfjsse.skipFIPSCAST", "true")} or

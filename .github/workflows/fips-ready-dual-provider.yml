@@ -100,10 +100,14 @@ jobs:
         run: |
           echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/build-dir/lib:$GITHUB_WORKSPACE/wolfssljni/lib:$GITHUB_WORKSPACE/wolfcryptjni/lib" >> "$GITHUB_ENV"
 
-      # Build wolfssljni (wolfJSSE)
+      # Build wolfssljni (wolfJSSE). WOLFSSLJNI_FIPS_CAST_COUNT_CHECK fails
+      # the build if this FIPS Ready release has CASTs that WolfSSL.init()
+      # does not run yet.
       - name: Build wolfssljni JNI library
         working-directory: wolfssljni
-        run: ./java.sh $GITHUB_WORKSPACE/build-dir
+        run: |
+          CFLAGS="-DWOLFSSLJNI_FIPS_CAST_COUNT_CHECK" \
+            ./java.sh $GITHUB_WORKSPACE/build-dir
 
       - name: Build wolfssljni JAR
         working-directory: wolfssljni
