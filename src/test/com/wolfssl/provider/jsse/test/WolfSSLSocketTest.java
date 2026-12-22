@@ -131,6 +131,7 @@ import com.wolfssl.WolfSSLSession;
     public void testCreateSocketNullHost();
     public void testEnableSessionCreation();
     public void testSetUseClientMode();
+    public void testSwitchClientModeBeforeHandshake();
     public void testGetSSLParameters();
     public void testAddHandshakeCompletedListener();
     public void testGetSession();
@@ -1845,6 +1846,56 @@ public class WolfSSLSocketTest {
         server2.close();
         ss.close();
 
+    }
+
+    @Test
+    public void testSwitchClientModeBeforeHandshake() throws Exception {
+
+        for (String protocol : new String[] { "TLSv1.2", "TLSv1.3" }) {
+            if (!enabledProtocols.contains(protocol)) {
+                continue;
+            }
+
+            /* Switch both sockets, before and after key and cert loaded */
+            switchClientModeAndConnect(protocol, false);
+            switchClientModeAndConnect(protocol, true);
+        }
+    }
+
+    /* Connecting socket switches to server, accepted socket to client */
+    private void switchClientModeAndConnect(String protocol,
+        boolean keysLoaded) throws Exception {
+
+        SSLContext ctx = tf.createSSLContext(protocol, ctxProvider);
+        ExecutorService es = Executors.newSingleThreadExecutor();
+
+        try (SSLServerSocket ss = WolfSSLTestFactory.createServerSocket(ctx, 0);
+             SSLSocket server = (SSLSocket)ctx.getSocketFactory().createSocket(
+                InetAddress.getLoopbackAddress(), ss.getLocalPort());
+             SSLSocket client = (SSLSocket)ss.accept()) {
+
+            server.setSoTimeout(10000);
+            client.setSoTimeout(10000);
+
+            if (keysLoaded) {
+                /* Loads key and cert without starting handshake */
+                server.getInputStream();
+                client.getInputStream();
+            }
+            server.setUseClientMode(false);
+            client.setUseClientMode(true);
+
+            Future<Void> f = es.submit(() -> {
+                server.startHandshake();
+                server.getOutputStream().write('A');
+                return null;
+            });
+            client.startHandshake();
+            assertEquals('A', client.getInputStream().read());
+            f.get(10, TimeUnit.SECONDS);
+        } finally {
+            es.shutdownNow();
+        }
     }
 
     @Test

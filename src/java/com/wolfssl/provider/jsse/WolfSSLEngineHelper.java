@@ -773,7 +773,8 @@ public class WolfSSLEngineHelper {
     }
 
     /**
-     * Set client mode for associated WOLFSSL session
+     * Set client mode for associated WOLFSSL session. Applied to native
+     * WOLFSSL later, in initHandshake().
      *
      * @param mode client mode (true/false)
      *
@@ -789,12 +790,6 @@ public class WolfSSLEngineHelper {
         }
 
         this.clientMode = mode;
-        if (this.clientMode) {
-            this.ssl.setConnectState();
-        }
-        else {
-            this.ssl.setAcceptState();
-        }
         this.modeSet = true;
     }
 
@@ -2067,6 +2062,14 @@ public class WolfSSLEngineHelper {
 
         /* Handshake is starting, no more client/server mode changes */
         this.handshakeStarted = true;
+
+        /* Set side, native may not allow client to server switch */
+        if (this.clientMode) {
+            this.ssl.setConnectState();
+        }
+        else {
+            this.ssl.setAcceptState();
+        }
 
         /* If InetAddress was used to create SSLSocket, use IP address for
          * session resumption to avoid DNS lookup with

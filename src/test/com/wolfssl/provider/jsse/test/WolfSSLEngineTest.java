@@ -4231,6 +4231,33 @@ public class WolfSSLEngineTest {
     }
 
     @Test
+    public void testSwitchClientModeBeforeHandshake() throws Exception {
+
+        for (String protocol : new String[] { "TLSv1.2", "TLSv1.3" }) {
+            if (!enabledProtocols.contains(protocol)) {
+                continue;
+            }
+
+            SSLContext localCtx = tf.createSSLContext(protocol, engineProvider);
+            SSLEngine server = localCtx.createSSLEngine();
+            SSLEngine client = localCtx.createSSLEngine("test", 11111);
+
+            server.setUseClientMode(true);
+            client.setUseClientMode(false);
+
+            /* Loads key and cert without starting handshake */
+            server.getSession();
+            client.getSession();
+
+            server.setUseClientMode(false);
+            client.setUseClientMode(true);
+
+            assertEquals(0, tf.testConnection(server, client,
+                null, null, "Testing"));
+        }
+    }
+
+    @Test
     public void testSetUseClientModeRejectedAfterHandshakeBegun()
         throws Exception {
 
