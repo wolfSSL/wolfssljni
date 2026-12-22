@@ -59,30 +59,10 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      # Cache AVD snapshot for faster emulator boot
-      - name: AVD cache
-        uses: actions/cache@v4
-        id: avd-cache
-        with:
-          path: |
-            ~/.android/avd/*
-            ~/.android/adb*
-          key: avd-30-x86_64-google_apis-v1
-
-      # Create AVD and generate snapshot for caching
-      - name: Create AVD and generate snapshot
-        if: steps.avd-cache.outputs.cache-hit != 'true'
-        uses: reactivecircus/android-emulator-runner@v2.37.0
-        with:
-          api-level: 30
-          arch: x86_64
-          target: google_apis
-          force-avd-creation: false
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          disable-animations: true
-          script: echo "Generated AVD snapshot for caching"
-
-      # Run instrumented tests on Android emulator
+      # Run instrumented tests on Android emulator. Each run cold boots a
+      # fresh AVD. AVD snapshots are not cached across jobs, since a
+      # restored snapshot can come up without Android system services
+      # running, and a cold boot is about as fast as restoring one.
       - name: Run Android Instrumented Tests
         uses: reactivecircus/android-emulator-runner@v2.37.0
         timeout-minutes: 15
@@ -90,8 +70,7 @@ jobs:
           api-level: 30
           arch: x86_64
           target: google_apis
-          force-avd-creation: false
-          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: |
             adb wait-for-device
