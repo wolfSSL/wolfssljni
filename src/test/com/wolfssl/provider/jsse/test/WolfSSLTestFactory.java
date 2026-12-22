@@ -1061,14 +1061,58 @@ class WolfSSLTestFactory {
         throws CertificateException, WolfSSLException,
         NoSuchAlgorithmException, IOException, WolfSSLJNIException {
 
+        return generateCert(commonName, isCA, issuer, keyUsage, 2048);
+    }
+
+    /**
+     * Generate a new RSA certificate with the given key size, basicConstraints,
+     * and an optional keyUsage extension set.
+     *
+     * @param commonName subject common name
+     * @param isCA true to set CA:TRUE, false to set CA:FALSE
+     * @param issuer entry whose key signs the new cert, or null to self sign
+     * @param keyUsage keyUsage extension value (ex: "keyCertSign,cRLSign"),
+     *        or null to leave the extension out
+     * @param keySize RSA key size in bits (ex: 2048, 4096)
+     *
+     * @return new private key and certificate
+     */
+    protected KeyStore.PrivateKeyEntry generateCert(String commonName,
+        boolean isCA, KeyStore.PrivateKeyEntry issuer, String keyUsage,
+        int keySize) throws CertificateException, WolfSSLException,
+        NoSuchAlgorithmException, IOException, WolfSSLJNIException {
+
+        return generateCert(commonName, isCA, issuer, keyUsage, "RSA", keySize);
+    }
+
+    /**
+     * Generate a new RSA or EC certificate with the given key algorithm and
+     * key size, basicConstraints, and an optional keyUsage extension set.
+     *
+     * @param commonName subject common name
+     * @param isCA true to set CA:TRUE, false to set CA:FALSE
+     * @param issuer entry whose key signs the new cert, or null to self sign
+     * @param keyUsage keyUsage extension value (ex: "keyCertSign,cRLSign"),
+     *        or null to leave the extension out
+     * @param keyAlg KeyPairGenerator algorithm (ex: "RSA", "EC")
+     * @param keySize key size in bits (ex: 2048, 3072 for RSA, 256, 384 for EC)
+     *
+     * @return new private key and certificate
+     */
+    protected KeyStore.PrivateKeyEntry generateCert(String commonName,
+        boolean isCA, KeyStore.PrivateKeyEntry issuer, String keyUsage,
+        String keyAlg, int keySize) throws CertificateException,
+        WolfSSLException, NoSuchAlgorithmException, IOException,
+        WolfSSLJNIException {
+
         WolfSSLCertificate x509 = null;
         WolfSSLCertificate issuerCert = null;
         WolfSSLX509Name subjectName = null;
         WolfSSLX509Name issuerName = null;
         X509Certificate cert = null;
 
-        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
-        kpg.initialize(2048);
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance(keyAlg);
+        kpg.initialize(keySize);
         KeyPair keyPair = kpg.generateKeyPair();
 
         try {
