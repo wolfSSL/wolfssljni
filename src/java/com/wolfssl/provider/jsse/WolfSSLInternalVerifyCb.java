@@ -604,13 +604,24 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
             }
         }
 
-        /* Case where native wolfSSL verification was already done and passed
-         * and we only want to do hostname verification if needed additionally.
-         * We do that here and return before going on to additional
-         * checkServerTrusted/checkClientTrusted() so that we do not
-         * duplicate verification. */
+        /* Case where native wolfSSL verification was already done and passed.
+         * Enforce CA distrust policies on TLS server chains and do hostname
+         * verification if needed, then return before going on to additional
+         * checkServerTrusted/checkClientTrusted() so that we do not duplicate
+         * verification. */
         if ((preverify_ok == 1) && (x509certs.length > 0) &&
             (tm instanceof WolfSSLTrustX509)) {
+            if (this.clientMode) {
+                try {
+                    ((WolfSSLTrustX509)tm).checkServerCADistrust(x509certs);
+                } catch (CertificateException | RuntimeException e) {
+                    this.verifyException = e;
+                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                        () -> "CA distrust policy rejected server cert: " +
+                        e.getMessage());
+                    return 0;
+                }
+            }
             return verifyHostnameOnly(x509certs[0]);
         }
 

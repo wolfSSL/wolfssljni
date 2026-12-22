@@ -110,6 +110,12 @@ class WolfSSLTestFactory {
      */
     public static final Object jdkTlsDisabledAlgorithmsLock = new Object();
 
+    /**
+     * Shared lock for synchronization around tests that modify or use the Java
+     * Security property: jdk.security.caDistrustPolicies
+     */
+    public static final Object jdkCaDistrustPoliciesLock = new Object();
+
     protected WolfSSLTestFactory() throws WolfSSLException {
         /* wolfJSSE example Java KeyStore files, containing:
          * all.jks               All certs
