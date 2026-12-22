@@ -94,11 +94,15 @@ static jobject g_crlCbIfaceObj;
  * WOLFJNI_IO_EVENT_FD_CLOSED, and ioInterrupted makes later socketSelect()
  * calls return without waiting. */
 typedef struct SSLAppData {
+    int javaPoll;                    /* return WANT_READ/WRITE to Java */
     int threadsInPoll;               /* number of threads in poll/select() */
 #ifndef USE_WINDOWS_API
+    int pollFd;                      /* private copy for layered sockets */
+    int pollFlags;                   /* original mode for rollback */
     int interruptFds[2];             /* pipe for interrupting socketSelect() */
     wolfSSL_Mutex* pollCountLock;    /* lock around threadsInPoll */
 #else
+    unsigned long pollNonBlocking;   /* original FIONBIO for rollback */
     volatile int ioInterrupted;      /* set by interruptBlockedIO() */
 #endif
     wolfSSL_Mutex* jniSessLock;      /* WOLFSSL session lock */
@@ -409,8 +413,10 @@ JNIEXPORT jlong JNICALL Java_com_wolfssl_WolfSSLSession_newSSL
          * out by either reader/writer thread before the other has a chance
          * to read it. But, we only use it for waking us up and don't care
          * much about actually reading the byte passed over the pipe. */
+        appData->javaPoll = 0;
         appData->threadsInPoll = 0;
 #ifndef USE_WINDOWS_API
+        appData->pollFd = -1;
         pollCountLock = (wolfSSL_Mutex*)XMALLOC(sizeof(wolfSSL_Mutex), NULL,
                                                 DYNAMIC_TYPE_TMP_BUFFER);
         if (pollCountLock == NULL) {
@@ -513,8 +519,25 @@ JNIEXPORT jlong JNICALL Java_com_wolfssl_WolfSSLSession_newSSL
     return sslPtr;
 }
 
-JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_setFd(JNIEnv* jenv,
-    jobject jcl, jlong sslPtr, jobject jsock, jint type)
+/**
+ * Set the file descriptor wolfSSL uses for socket I/O.
+ *
+ * @param jenv       JNI environment for the calling thread
+ * @param session    Java WolfSSLSession that keeps the SocketImpl alive
+ *                   while Java polls the original fd
+ * @param ssl        native WOLFSSL session
+ * @param jsock      Java Socket or DatagramSocket
+ * @param type       1 for Socket, 2 for DatagramSocket
+ * @param descriptor receives the FileDescriptor to register with the Java
+ *                   Selector, or NULL for native select()/poll()
+ * @param duplicate  empty FileDescriptor to hold a private copy of the fd
+ *                   for Java polling, or NULL to use the original fd.
+ *                   Duplication requires F_DUPFD_CLOEXEC.
+ *
+ * @return SSL_SUCCESS on success, otherwise SSL_FAILURE.
+ */
+static jint setSocketFd(JNIEnv* jenv, jobject session, WOLFSSL* ssl,
+    jobject jsock, jint type, jobject* descriptor, jobject duplicate)
 {
     int fd;
     int ret = SSL_SUCCESS;
@@ -526,8 +549,6 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_setFd(JNIEnv* jenv,
     /* FIONBIO enables non-blocking mode when set to non-zero */
     unsigned long nonBlocking = 1;
 #endif
-    WOLFSSL* ssl = (WOLFSSL*)(uintptr_t)sslPtr;
-    (void)jcl;
 
     if (jenv == NULL || ssl == NULL || jsock == NULL) {
         printf("Error: bad function args, native setFd() wrapper\n");
@@ -547,6 +568,9 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_setFd(JNIEnv* jenv,
         }
         /* Get SocketImpl 'impl' object */
         impl = (*jenv)->GetObjectField(jenv, jsock, fid);
+        if (impl == NULL) {
+            return SSL_FAILURE;
+        }
 
         /* SocketImpl object may hold a delegate object inside on
          * some Java versions. Delegate SocketImpl is held inside 'impl'
@@ -607,7 +631,9 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_setFd(JNIEnv* jenv,
 
     fdesc = (*jenv)->GetObjectField(jenv, impl, fid);
     if (fdesc == NULL) {
-        printf("Info: FileDescriptor fd object is NULL!\n");
+        if (descriptor == NULL) {
+            printf("Info: FileDescriptor fd object is NULL!\n");
+        }
         return SSL_FAILURE;
     }
 
@@ -631,6 +657,77 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_setFd(JNIEnv* jenv,
     }
 
     fd = (*jenv)->GetIntField(jenv, fdesc, fid);
+
+    if (descriptor != NULL) {
+        SSLAppData* appData = (SSLAppData*)wolfSSL_get_app_data(ssl);
+        jfieldID ownerFid = NULL;
+
+        if (duplicate == NULL) {
+            jcls = (*jenv)->GetObjectClass(jenv, session);
+            if (jcls == NULL) {
+                return SSL_FAILURE;
+            }
+
+            ownerFid = (*jenv)->GetFieldID(jenv, jcls, "pollSocketImpl",
+                "Ljava/net/SocketImpl;");
+            if (ownerFid == NULL) {
+                return SSL_FAILURE;
+            }
+        }
+
+    #ifndef USE_WINDOWS_API
+        if (duplicate != NULL) {
+        #ifdef F_DUPFD_CLOEXEC
+            /* Keep a private descriptor if the caller can close its socket. */
+            fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        #else
+            return SSL_FAILURE;
+        #endif
+        }
+        if (fd < 0) {
+            return SSL_FAILURE;
+        }
+
+        appData->pollFlags = fcntl(fd, F_GETFL, 0);
+        if ((appData->pollFlags < 0) ||
+            (wolfSSL_set_fd(ssl, fd) != SSL_SUCCESS)) {
+            if (duplicate != NULL) {
+                close(fd);
+            }
+            return SSL_FAILURE;
+        }
+
+        if (duplicate != NULL) {
+            appData->pollFd = fd;
+            (*jenv)->SetIntField(jenv, duplicate, fid, fd);
+            fdesc = duplicate;
+        }
+    #else
+        if ((duplicate != NULL) || (fd < 0)) {
+            return SSL_FAILURE;
+        }
+
+        /* Winsock cannot query FIONBIO. If the JDK does not expose the
+         * original mode, use streams before changing the socket. */
+        jcls = (*jenv)->GetObjectClass(jenv, impl);
+        fid = (*jenv)->GetFieldID(jenv, jcls, "nonBlocking", "Z");
+        if (fid == NULL) {
+            (*jenv)->ExceptionClear(jenv);
+            return SSL_FAILURE;
+        }
+        appData->pollNonBlocking = (*jenv)->GetBooleanField(jenv, impl, fid);
+        if (wolfSSL_set_fd(ssl, fd) != SSL_SUCCESS) {
+            return SSL_FAILURE;
+        }
+    #endif
+
+        /* Keep the JDK descriptor owner alive through deregistration. */
+        if (ownerFid != NULL) {
+            (*jenv)->SetObjectField(jenv, session, ownerFid, impl);
+        }
+        *descriptor = fdesc;
+        return SSL_SUCCESS;
+    }
 
     /* set socket to non-blocking so we can use select() to detect
      * WANT_READ / WANT_WRITE */
@@ -662,6 +759,119 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_setFd(JNIEnv* jenv,
     }
 
     return (jint)ret;
+}
+
+JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_setFd(JNIEnv* jenv,
+    jobject jcl, jlong sslPtr, jobject jsock, jint type)
+{
+    return setSocketFd(jenv, jcl, (WOLFSSL*)(uintptr_t)sslPtr, jsock, type,
+        NULL, NULL);
+}
+
+#if defined(USE_WOLFSSL_IO) && !defined(WOLFSSL_DTLS_ONLY)
+/* Drain bytes already read by the application, then use the socket for
+ * this and all subsequent reads. The descriptor is non-blocking. */
+static int recvPreRead(WOLFSSL* ssl, char* buf, int sz, void* ctx)
+{
+    int ret = NativeSSLIORecvCb(ssl, buf, sz, ctx);
+
+    if (ret == WOLFSSL_CBIO_ERR_WANT_READ) {
+        wolfSSL_SSLSetIORecv(ssl, EmbedReceive);
+        ret = EmbedReceive(ssl, buf, sz, ctx);
+    }
+
+    return ret;
+}
+#endif
+
+/* Return the FileDescriptor to register with the Java selector, or NULL if
+ * Java should use socket streams. After a successful return, Java calls
+ * finishPolling() with the result of registration. */
+JNIEXPORT jobject JNICALL Java_com_wolfssl_WolfSSLSession_setFdForPolling
+  (JNIEnv* jenv, jobject jcl, jlong sslPtr, jobject jsock, jobject duplicate,
+   jboolean preRead)
+{
+    WOLFSSL* ssl = (WOLFSSL*)(uintptr_t)sslPtr;
+    SSLAppData* appData = NULL;
+    jobject descriptor = NULL;
+    jint ret;
+    (void)preRead;
+
+    if (ssl == NULL) {
+        return NULL;
+    }
+#if !defined(USE_WOLFSSL_IO) || defined(WOLFSSL_DTLS_ONLY)
+    if (preRead) {
+        return NULL;
+    }
+#endif
+
+    appData = (SSLAppData*)wolfSSL_get_app_data(ssl);
+    if ((appData == NULL) || (appData->javaPoll != 0)) {
+        return NULL;
+    }
+
+    ret = setSocketFd(jenv, jcl, ssl, jsock, 1, &descriptor, duplicate);
+    if (ret != SSL_SUCCESS) {
+        return NULL;
+    }
+
+    return descriptor;
+}
+
+/* If registration with the Java Selector succeeded, let Java wait for
+ * socket I/O on WANT_READ or WANT_WRITE. If preRead is set, install
+ * recvPreRead() to deliver the application's buffered bytes first.
+ *
+ * If registration failed, restore the socket's original blocking mode,
+ * close any duplicate fd and clear the fd on the WOLFSSL session. */
+JNIEXPORT void JNICALL Java_com_wolfssl_WolfSSLSession_finishPolling
+  (JNIEnv* jenv, jobject jcl, jlong sslPtr, jboolean registered,
+   jboolean preRead)
+{
+    WOLFSSL* ssl = (WOLFSSL*)(uintptr_t)sslPtr;
+    SSLAppData* appData = NULL;
+    (void)jenv;
+    (void)jcl;
+    (void)preRead;
+
+    if (ssl == NULL) {
+        return;
+    }
+
+    appData = (SSLAppData*)wolfSSL_get_app_data(ssl);
+    if (appData == NULL) {
+        return;
+    }
+
+    if (!registered) {
+        /* The JDK may already have put the original socket in non-blocking
+         * mode. POSIX duplicates share that flag with the original. */
+        int fd = wolfSSL_get_fd(ssl);
+    #ifndef USE_WINDOWS_API
+        if ((appData->pollFlags & O_NONBLOCK) == 0) {
+            int flags = fcntl(fd, F_GETFL, 0);
+            if ((flags >= 0) && (flags & O_NONBLOCK)) {
+                fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+            }
+        }
+        if (appData->pollFd >= 0) {
+            close(appData->pollFd);
+            appData->pollFd = -1;
+        }
+    #else
+        ioctlsocket(fd, FIONBIO, &appData->pollNonBlocking);
+    #endif
+        wolfSSL_set_fd(ssl, -1);
+        return;
+    }
+
+    appData->javaPoll = 1;
+#if defined(USE_WOLFSSL_IO) && !defined(WOLFSSL_DTLS_ONLY)
+    if (preRead) {
+        wolfSSL_SSLSetIORecv(ssl, recvPreRead);
+    }
+#endif
 }
 
 JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_useCertificateFile
@@ -1211,9 +1421,9 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_connect
                         (err == SSL_ERROR_WANT_WRITE))) {
 
             sockfd = wolfSSL_get_fd(ssl);
-            if (sockfd == -1) {
-                /* For I/O that does not use sockets, sockfd may be -1,
-                 * skip try to call select() */
+            if ((sockfd == -1) || (appData->javaPoll != 0)) {
+                /* Callback I/O may leave sockfd at -1. With javaPoll set,
+                 * Java handles any wait for socket I/O. */
                 break;
             }
 
@@ -1332,9 +1542,9 @@ static int SSLWriteNonblockingWithSelectPoll(WOLFSSL* ssl, byte* data,
             ((err == SSL_ERROR_WANT_READ) || (err == SSL_ERROR_WANT_WRITE))) {
 
             sockfd = wolfSSL_get_fd(ssl);
-            if (sockfd == -1) {
-                /* For I/O that does not use sockets, sockfd may be -1,
-                 * skip try to call select() */
+            if ((sockfd == -1) || (appData->javaPoll != 0)) {
+                /* Callback I/O may leave sockfd at -1. With javaPoll set,
+                 * Java handles any wait for socket I/O. */
                 break;
             }
 
@@ -1579,9 +1789,9 @@ static int SSLReadNonblockingWithSelectPoll(WOLFSSL* ssl, byte* out,
             ((err == SSL_ERROR_WANT_READ) || (err == SSL_ERROR_WANT_WRITE))) {
 
             sockfd = wolfSSL_get_fd(ssl);
-            if (sockfd == -1) {
-                /* For I/O that does not use sockets, sockfd may be -1,
-                 * skip try to call select() */
+            if ((sockfd == -1) || (appData->javaPoll != 0)) {
+                /* Callback I/O may leave sockfd at -1. With javaPoll set,
+                 * Java handles any wait for socket I/O. */
                 break;
             }
 
@@ -1839,9 +2049,9 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_accept
                         (err == SSL_ERROR_WANT_WRITE))) {
 
             sockfd = wolfSSL_get_fd(ssl);
-            if (sockfd == -1) {
-                /* For I/O that does not use sockets, sockfd may be -1,
-                 * skip try to call select() */
+            if ((sockfd == -1) || (appData->javaPoll != 0)) {
+                /* Callback I/O may leave sockfd at -1. With javaPoll set,
+                 * Java handles any wait for socket I/O. */
                 break;
             }
 
@@ -2003,6 +2213,10 @@ JNIEXPORT void JNICALL Java_com_wolfssl_WolfSSLSession_freeSSL
             appData->pollCountLock = NULL;
         }
 
+        if (appData->pollFd >= 0) {
+            close(appData->pollFd);
+        }
+
         /* close pipe() descriptors */
         closeInterruptPipe(appData);
 #endif
@@ -2156,9 +2370,9 @@ JNIEXPORT jint JNICALL Java_com_wolfssl_WolfSSLSession_shutdownSSL
             }
 
             sockfd = wolfSSL_get_fd(ssl);
-            if (sockfd == -1) {
-                /* For I/O that does not use sockets, sockfd may be -1,
-                 * skip try to call select() */
+            if ((sockfd == -1) || (appData->javaPoll != 0)) {
+                /* Callback I/O may leave sockfd at -1. With javaPoll set,
+                 * Java handles any wait for socket I/O. */
                 break;
             }
 
@@ -2439,9 +2653,9 @@ JNIEXPORT jlong JNICALL Java_com_wolfssl_WolfSSLSession_get1Session
             if (ret <= 0 && (err == SSL_ERROR_WANT_READ)) {
 
                 sockfd = wolfSSL_get_fd(ssl);
-                if (sockfd == -1) {
-                    /* For I/O that does not use sockets, sockfd may be -1,
-                     * skip try to call select() */
+                if ((sockfd == -1) || (appData->javaPoll != 0)) {
+                    /* Callback I/O may leave sockfd at -1. With javaPoll set,
+                     * skip the native wait for a session ticket. */
                     break;
                 }
 

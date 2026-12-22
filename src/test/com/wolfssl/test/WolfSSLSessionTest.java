@@ -31,6 +31,13 @@ import static org.junit.Assert.*;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.channels.ClosedSelectorException;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.net.Socket;
@@ -42,6 +49,7 @@ import java.net.UnknownHostException;
 import java.net.ConnectException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.logging.Handler;
 import java.util.logging.Logger;
@@ -50,9 +58,11 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.locks.LockSupport;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.Security;
@@ -1502,6 +1512,280 @@ public class WolfSSLSessionTest {
             fail("Failed freeSSL test");
             e.printStackTrace();
 
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void test_WolfSSLSession_polling() throws Exception {
+
+        Assume.assumeTrue(WolfSSLSession.supportsJavaPolling());
+        checkPolling(false);
+        checkPolling(true);
+    }
+
+    /* Wait until the reader parks so cancellation must wake it. */
+    private static Future<?> startPollingRead(WolfSSLSession ssl)
+        throws Exception {
+
+        FutureTask<SocketException> wait = new FutureTask<>(() ->
+            assertThrows(SocketException.class,
+                () -> ssl.waitForIO(WolfSSL.SSL_ERROR_WANT_READ, 0)));
+        Thread reader = new Thread(wait);
+        reader.setDaemon(true);
+        reader.start();
+
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (LockSupport.getBlocker(reader) == null) {
+            assertTrue("waitForIO() did not park", System.nanoTime() < end);
+            Thread.sleep(1);
+        }
+        return wait;
+    }
+
+    private void checkPolling(boolean interrupt) throws Exception {
+
+        InetAddress host = InetAddress.getLoopbackAddress();
+        int read = WolfSSL.SSL_ERROR_WANT_READ;
+
+        try (ServerSocket ss = WolfSSLTestCommon.createServerSocket(0);
+             Socket peer = new Socket(host, ss.getLocalPort()) { };
+             Socket socket = ss.accept();
+             DatagramSocket udp = new DatagramSocket(null)) {
+
+            WolfSSLSession ssl = new WolfSSLSession(ctx, false);
+            try {
+                /* A retained Socket subclass must use its own streams. */
+                assertFalse(ssl.setFdForPolling(peer, () -> { }, null));
+                SocketException e = assertThrows(SocketException.class,
+                    () -> ssl.waitForIO(read, 1000));
+                assertEquals("Socket not registered for polling",
+                    e.getMessage());
+
+                assertTrue(ssl.setFdForPolling(socket, null, null));
+                assertThrows(IllegalStateException.class,
+                    () -> ssl.setFdForPolling(socket, null, null));
+                assertThrows(IllegalStateException.class,
+                    () -> ssl.setFd(peer));
+                assertThrows(IllegalStateException.class,
+                    () -> ssl.setFd(udp));
+
+                assertThrows(IllegalArgumentException.class,
+                    () -> ssl.waitForIO(WolfSSL.SSL_ERROR_NONE, 1000));
+                assertThrows(IllegalArgumentException.class,
+                    () -> ssl.waitForIO(read, -1));
+                assertThrows(SocketTimeoutException.class,
+                    () -> ssl.waitForIO(read, 50));
+                ssl.waitForIO(WolfSSL.SSL_ERROR_WANT_WRITE, 2000);
+
+                /* Stop polling while a read is waiting for the idle peer. */
+                Future<?> wait = startPollingRead(ssl);
+                if (interrupt) {
+                    assertEquals(WolfSSL.SSL_SUCCESS, ssl.interruptBlockedIO());
+                } else {
+                    ssl.stopPolling();
+                }
+                wait.get(2, TimeUnit.SECONDS);
+
+                /* Both forms of cancellation are permanent. */
+                assertThrows(SocketException.class,
+                    () -> ssl.waitForIO(read, 1000));
+                assertThrows(IllegalStateException.class,
+                    () -> ssl.setFdForPolling(socket, null, null));
+                assertThrows(IllegalStateException.class,
+                    () -> ssl.setFd(peer));
+            } finally {
+                ssl.freeSSL();
+            }
+            SocketException e = assertThrows(SocketException.class,
+                () -> ssl.waitForIO(read, 1000));
+            assertEquals("Socket is closed", e.getMessage());
+            assertThrows(IllegalStateException.class,
+                () -> ssl.setFdForPolling(socket, null, null));
+            assertThrows(IllegalStateException.class, () -> ssl.setFd(peer));
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void test_WolfSSLSession_pollingSelectorFailure() throws Exception {
+
+        Assume.assumeTrue(WolfSSLSession.supportsJavaPolling());
+        Field poller = WolfSSLSession.class.getDeclaredField("poller");
+        Field key = poller.getType().getDeclaredField("key");
+        poller.setAccessible(true);
+        key.setAccessible(true);
+
+        try (ServerSocket ss = WolfSSLTestCommon.createServerSocket(0);
+             SocketChannel peer = SocketChannel.open(new InetSocketAddress(
+                 InetAddress.getLoopbackAddress(), ss.getLocalPort()));
+             Socket socket = ss.accept()) {
+
+            WolfSSLSession ssl = new WolfSSLSession(ctx, false);
+            try {
+                assertTrue(ssl.setFdForPolling(socket, null, null));
+                Future<?> wait = startPollingRead(ssl);
+                Object current = poller.get(ssl);
+                SelectionKey registered = (SelectionKey)key.get(current);
+                Selector selector = registered.selector();
+
+                /* A writable key with no poller makes onReady() throw. */
+                peer.configureBlocking(false);
+                peer.register(selector, SelectionKey.OP_WRITE);
+                selector.wakeup();
+                wait.get(2, TimeUnit.SECONDS);
+                ssl.stopPolling();
+                assertFalse(selector.isOpen());
+            } finally {
+                ssl.freeSSL();
+            }
+
+            /* The next registration must get a working selector. */
+            WolfSSLSession retry = new WolfSSLSession(ctx, false);
+            try {
+                assertTrue(retry.setFdForPolling(socket, null, null));
+                retry.waitForIO(WolfSSL.SSL_ERROR_WANT_WRITE, 2000);
+            } finally {
+                retry.freeSSL();
+            }
+        }
+    }
+
+    @Test
+    public void test_WolfSSLSession_pollingRollback() throws Exception {
+
+        Assume.assumeTrue(WolfSSLSession.supportsJavaPolling());
+        checkPollingRollback(null);
+        checkPollingRollback(() -> { });
+    }
+
+    /* Fail registration after the channel is made non-blocking. */
+    private static boolean registerWithClosedSelector(WolfSSLSession ssl,
+        Socket socket, Runnable onClose) throws Exception {
+
+        Class<?> poller = Class.forName("com.wolfssl.WolfSSLSocketPoller");
+        Field groups = poller.getDeclaredField("groups");
+        Field next = poller.getDeclaredField("next");
+        groups.setAccessible(true);
+        next.setAccessible(true);
+
+        Class<?> group = groups.getType().getComponentType();
+        Constructor<?> ctor = group.getDeclaredConstructor();
+        Field selector = group.getDeclaredField("selector");
+        ctor.setAccessible(true);
+        selector.setAccessible(true);
+        Object closed = ctor.newInstance();
+        ((Selector)selector.get(closed)).close();
+
+        /* Restore the slot before other connections can use it. */
+        synchronized (poller) {
+            Object[] slots = (Object[])groups.get(null);
+            int slot = next.getInt(null);
+            Object saved = slots[slot];
+            try {
+                slots[slot] = closed;
+                return ssl.setFdForPolling(socket, onClose, null);
+            } finally {
+                slots[slot] = saved;
+            }
+        }
+    }
+
+    @SuppressWarnings("try") /* Close before checking for EOF on the peer. */
+    private void checkPollingRollback(Runnable onClose) throws Exception {
+
+        try (ServerSocket ss = WolfSSLTestCommon.createServerSocket(0);
+             Socket socket = new Socket(InetAddress.getLoopbackAddress(),
+                 ss.getLocalPort());
+             Socket peer = ss.accept()) {
+
+            WolfSSLSession ssl = new WolfSSLSession(ctx, false);
+            try {
+                try {
+                    boolean registered = registerWithClosedSelector(ssl,
+                        socket, onClose);
+                    if (!registered && onClose != null) {
+                        /* Socket duplication unavailable. */
+                        return;
+                    }
+                    fail("Expected ClosedSelectorException");
+                } catch (ClosedSelectorException expected) {
+                    /* finishPolling() must undo the native setup. */
+                }
+
+                assertEquals(-1, ssl.getFd());
+                assertFalse(socket.isClosed());
+                peer.getOutputStream().write(1);
+                assertEquals(1, socket.getInputStream().read());
+                assertTrue(ssl.setFdForPolling(socket, onClose, null));
+            } finally {
+                ssl.freeSSL();
+            }
+
+            /* A leaked duplicate would keep the peer connected. */
+            socket.close();
+            peer.setSoTimeout(2000);
+            assertEquals(-1, peer.getInputStream().read());
+        }
+    }
+
+    @Test
+    public void test_WolfSSLSession_pollingPreRead() throws Exception {
+
+        Assume.assumeTrue(WolfSSLSession.supportsJavaPolling());
+        int[] calls = { 0 };
+
+        try (ServerSocket ss = WolfSSLTestCommon.createServerSocket(0);
+             Socket socket = new Socket(InetAddress.getLoopbackAddress(),
+                 ss.getLocalPort())) {
+
+            WolfSSLSession ssl = new WolfSSLSession(ctx, false);
+            try {
+                boolean registered = ssl.setFdForPolling(socket, null,
+                    (session, buf, sz, context) -> {
+                        calls[0]++;
+                        if (calls[0] == 1) {
+                            /* First byte of a TLS handshake record. */
+                            buf[0] = 0x16;
+                            return 1;
+                        }
+                        return WolfSSL.WOLFSSL_CBIO_ERR_WANT_READ;
+                    });
+                Assume.assumeTrue("Pre-read callback unavailable", registered);
+
+                /* Once preRead is exhausted, retries use the idle Socket. */
+                for (int i = 0; i < 2; i++) {
+                    assertEquals(WolfSSL.SSL_ERROR_WANT_READ,
+                        ssl.getError(ssl.connect(2000)));
+                }
+                assertEquals(2, calls[0]);
+            } finally {
+                ssl.freeSSL();
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("try") /* Closing the socket triggers onClose. */
+    public void test_WolfSSLSession_pollingOwnerClose() throws Exception {
+
+        Assume.assumeTrue(WolfSSLSession.supportsJavaPolling());
+        CountDownLatch closed = new CountDownLatch(1);
+
+        try (ServerSocket ss = WolfSSLTestCommon.createServerSocket(0);
+             Socket socket = new Socket(InetAddress.getLoopbackAddress(),
+                 ss.getLocalPort())) {
+
+            WolfSSLSession ssl = new WolfSSLSession(ctx, false);
+            try {
+                boolean registered = ssl.setFdForPolling(socket,
+                    closed::countDown, null);
+                Assume.assumeTrue("Socket duplication unavailable", registered);
+                assertEquals(1, closed.getCount());
+                socket.close();
+                assertTrue("Missing onClose callback",
+                    closed.await(2, TimeUnit.SECONDS));
+            } finally {
+                ssl.freeSSL();
+            }
         }
     }
 
@@ -3546,6 +3830,48 @@ public class WolfSSLSessionTest {
                 /* restore system property */
                 Security.setProperty(
                     "wolfssl.readWriteByteBufferPool.bufferSize", originalProp);
+            }
+        }
+    }
+
+    @Test
+    public void test_WolfSSLSession_byteBufferPoolDefaults() throws Exception {
+
+        synchronized (byteBufferPoolPropertyLock) {
+            String size = "wolfssl.readWriteByteBufferPool.size";
+            String bytes = "wolfssl.readWriteByteBufferPool.bufferSize";
+            String oldSize = Security.getProperty(size);
+            String oldBytes = Security.getProperty(bytes);
+            Field max = WolfSSLSession.class.getDeclaredField("MAX_POOL_SIZE");
+            Method acquire = WolfSSLSession.class.getDeclaredMethod(
+                "acquireDirectBuffer", ArrayDeque.class);
+            ArrayDeque<ByteBuffer> pool = new ArrayDeque<>();
+
+            max.setAccessible(true);
+            acquire.setAccessible(true);
+            try {
+                for (String value : new String[] { "", "invalid", "0" }) {
+                    Security.setProperty(size, "1");
+                    Security.setProperty(bytes, "65536");
+                    new WolfSSLSession(ctx, false).freeSSL();
+                    assertEquals(1, max.getInt(null));
+                    ByteBuffer buf = (ByteBuffer)acquire.invoke(null, pool);
+                    assertEquals(65536, buf.capacity());
+                    pool.offer(buf);
+
+                    /* New sessions must use the defaults even on a thread
+                     * that has already pooled a larger buffer. */
+                    Security.setProperty(size, value);
+                    Security.setProperty(bytes, value);
+                    new WolfSSLSession(ctx, false).freeSSL();
+                    assertEquals(16, max.getInt(null));
+                    buf = (ByteBuffer)acquire.invoke(null, pool);
+                    assertEquals(17 * 1024, buf.capacity());
+                }
+            } finally {
+                Security.setProperty(size, oldSize == null ? "" : oldSize);
+                Security.setProperty(bytes, oldBytes == null ? "" : oldBytes);
+                new WolfSSLSession(ctx, false).freeSSL();
             }
         }
     }

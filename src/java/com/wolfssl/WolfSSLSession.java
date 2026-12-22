@@ -21,16 +21,21 @@
 
 package com.wolfssl;
 
-import java.util.Arrays;
+import java.io.FileDescriptor;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketImpl;
 import java.net.DatagramSocket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.lang.StringBuilder;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.security.Security;
 
 /**
@@ -110,31 +115,114 @@ public class WolfSSLSession {
     /* lock around native WOLFSSL pointer use */
     private final Object sslLock = new Object();
 
+    /* Waits for socket I/O readiness on a shared Java selector. */
+    private volatile WolfSSLSocketPoller poller;
+
+    /* Keep SocketImpl set by JNI alive until selector releases its fd.
+     * Otherwise JDK cleaner can close it early. */
+    private SocketImpl pollSocketImpl;
+
     /* Is static direct ByteBuffer pool enabled for read/write() calls */
     private boolean byteBufferPoolEnabled = true;
 
-    /* Maximum direct ByteBuffer pool size */
-    private static int MAX_POOL_SIZE = 16;
+    /* Selectors wake callers, which do TLS and socket I/O. Use one selector
+     * and one direct buffer pool per four CPUs to balance contention on small
+     * transfers against the cost of extra threads and buffers. Cap both at
+     * eight on large systems. */
+    static final int IO_PARALLELISM = Math.min(8, Math.max(1,
+        Runtime.getRuntime().availableProcessors() / 4));
+    private static final int DEFAULT_POOL_SIZE = 16;
+    private static volatile int MAX_POOL_SIZE = DEFAULT_POOL_SIZE;
 
-    /* Size of each direct ByteBuffer in the pool. This is set to 17KB, which
-     * is slightly larger than the maximum SSL record size (16KB). This
-     * allows for some overhead (SSL record header, etc) */
-    private static int BUFFER_SIZE = 17 * 1024;
+    /* Allow room for 16 KiB of TLS data plus record overhead. */
+    private static final int DEFAULT_BUFFER_SIZE = 17 * 1024;
+    private static volatile int BUFFER_SIZE = DEFAULT_BUFFER_SIZE;
 
-    /* Thread-local direct ByteBuffer pool for optimized JNI direct memory
-     * access. Passing byte[] and offset down to JNI, on some systems this
-     * will cause unaligned memory access, with pointer addition
-     * (buffer + offset). Unaligned memory access can be considerably slower
-     * (ex: Aarch64). To avoid this, we use a thread-local pool of ByteBuffers
-     * here so native JNI does not do unaligned memory access and to eliminate
-     * cross-thread contention. */
-    private static final ThreadLocal<ConcurrentLinkedQueue<ByteBuffer>> directBufferPool =
-        ThreadLocal.withInitial(() -> new ConcurrentLinkedQueue<>());
+    private static final Method isVirtual;
+
+    /* Virtual threads share pools and return their buffers before waiting
+     * for I/O. Platform threads use a thread-local pool. */
+    private static final ArrayList<ArrayDeque<ByteBuffer>> virtualPools;
+    private static final ThreadLocal<ArrayDeque<ByteBuffer>> directBufferPool;
 
     /* Zero-filled byte array used to overwrite pooled direct ByteBuffers
      * before reuse. Read-only after being sized, so it is read concurrently
      * without a lock. Grown under a short class-lock in wipeDirectBuffer(). */
-    private static volatile byte[] directBufferZeroFill = new byte[0];
+    private static volatile byte[] directBufferZeroFill;
+
+    static {
+        Method method = null;
+
+        try {
+            Thread.class.getMethod("ofVirtual").invoke(null);
+            method = Thread.class.getMethod("isVirtual");
+        } catch (ReflectiveOperationException | SecurityException e) {
+            /* Use native select()/poll() on older JDKs. */
+        }
+
+        isVirtual = method;
+
+        virtualPools = new ArrayList<>(IO_PARALLELISM);
+        for (int i = 0; i < IO_PARALLELISM; i++) {
+            virtualPools.add(new ArrayDeque<>(1));
+        }
+
+        directBufferPool = ThreadLocal.withInitial(() -> new ArrayDeque<>(1));
+        directBufferZeroFill = new byte[0];
+    }
+
+    /**
+     * Check if the current runtime supports virtual threads.
+     *
+     * @return true if virtual threads are available
+     */
+    public static boolean supportsVirtualThreads() {
+        return isVirtual != null;
+    }
+
+    /**
+     * Check if wolfJSSE can wait for socket I/O using a Java Selector.
+     *
+     * @return true if virtual threads and the JDK selector API are available
+     */
+    public static boolean supportsJavaPolling() {
+        return supportsVirtualThreads() && WolfSSLSocketPoller.isAvailable();
+    }
+
+    /**
+     * Check if the calling thread is a virtual thread.
+     *
+     * @return true if the current thread is virtual
+     */
+    public static boolean isVirtualThread() {
+
+        if (isVirtual == null) {
+            return false;
+        }
+
+        try {
+            Thread thread = Thread.currentThread();
+            return (boolean)isVirtual.invoke(thread, (Object[])null);
+
+        } catch (ReflectiveOperationException e) {
+            return false;
+        }
+    }
+
+    /* Use the virtual thread ID to spread I/O across the shared pools.
+     * Platform threads have their own thread-local pool. */
+    @SuppressWarnings("deprecation")
+    private static ArrayDeque<ByteBuffer> bufferPool() {
+
+        if (isVirtualThread()) {
+            long threadId = Thread.currentThread().getId();
+            int index = (int)(threadId % IO_PARALLELISM);
+
+            return virtualPools.get(index);
+        }
+
+        return directBufferPool.get();
+    }
 
     /**
      * Check if static direct ByteBuffer pool has been disabled for
@@ -162,16 +250,14 @@ public class WolfSSLSession {
     }
 
     /**
-     * Check if the maximum size of the static per-thread direct
-     * ByteBuffer pool has been adjusted by setting of the
+     * Check if the maximum size of the direct ByteBuffer pool was set by the
      * "wolfssl.readWriteByteBufferPool.size" Security property.
      *
-     * @return the size set, or the current default
-     * (MAX_POOL_SIZE) if not.
+     * @return the configured size or {@value #DEFAULT_POOL_SIZE}
      */
     private int readWritePoolGetMaxSizeFromProperty() {
 
-        int maxSize = MAX_POOL_SIZE;
+        int maxSize = DEFAULT_POOL_SIZE;
 
         String sizeProp =
             Security.getProperty("wolfssl.readWriteByteBufferPool.size");
@@ -196,15 +282,14 @@ public class WolfSSLSession {
     }
 
     /**
-     * Check if the size of the ByteBuffers in the static per-thread
-     * pool has been adjusted by setting of the
+     * Check if the size of each pooled ByteBuffer was set by the
      * "wolfssl.readWriteByteBufferPool.bufferSize" Security property.
      *
-     * @return the size set, or the current default (BUFFER_SIZE) if not.
+     * @return the configured size in bytes or {@value #DEFAULT_BUFFER_SIZE}
      */
     private int readWritePoolGetBufferSizeFromProperty() {
 
-        int bufferSize = BUFFER_SIZE;
+        int bufferSize = DEFAULT_BUFFER_SIZE;
 
         String sizeProp =
             Security.getProperty("wolfssl.readWriteByteBufferPool.bufferSize");
@@ -247,100 +332,67 @@ public class WolfSSLSession {
         /* Use class lock for static fields shared across all
          * WolfSSLSession instances */
         synchronized (WolfSSLSession.class) {
-            /* Check if the maximum size of the static per-thread direct
-             * ByteBuffer pool has been adjusted by setting of the
-             * "wolfssl.readWriteByteBufferPool.size" Security property. */
+            /* Check the pool size and the size of each direct ByteBuffer */
             WolfSSLSession.MAX_POOL_SIZE =
                 readWritePoolGetMaxSizeFromProperty();
-
-            /* Check if the size of the ByteBuffers in the static per-thread
-             * pool has been adjusted by setting of the
-             * "wolfssl.readWriteByteBufferPool.bufferSize" Security property. */
             WolfSSLSession.BUFFER_SIZE =
                 readWritePoolGetBufferSizeFromProperty();
         }
     }
 
-    /**
-     * Overwrite a direct ByteBuffer's full capacity with zeros so a pooled
-     * or discarded buffer does not retain decrypted plaintext. Leaves the
-     * buffer cleared for reuse. The full-capacity copy runs without the pool
-     * lock to avoid serializing all threads on it.
-     *
-     * @param buffer direct ByteBuffer to wipe
-     */
-    private static void wipeDirectBuffer(ByteBuffer buffer) {
+    /* Clear any plaintext before reusing or discarding the buffer. */
+    private static void wipeDirectBuffer(ByteBuffer buffer, int used) {
 
-        int cap = buffer.capacity();
-        byte[] zeros = directBufferZeroFill;
+        buffer.clear();
+        if (used == 0) {
+            return;
+        }
 
         /* Grow the shared zero source under a short lock only when needed */
-        if (zeros.length < cap) {
+        byte[] zeros = directBufferZeroFill;
+        if (zeros.length < used) {
             synchronized (WolfSSLSession.class) {
-                if (directBufferZeroFill.length < cap) {
-                    directBufferZeroFill = new byte[cap];
+                if (directBufferZeroFill.length < used) {
+                    directBufferZeroFill = new byte[buffer.capacity()];
                 }
                 zeros = directBufferZeroFill;
             }
         }
 
-        buffer.clear();
-        buffer.put(zeros, 0, cap);
+        buffer.put(zeros, 0, used);
         buffer.clear();
     }
 
-    /**
-     * Get a DirectByteBuffer from the thread-local pool or allocate a new one
-     * if the pool is empty.
-     *
-     * @return a direct ByteBuffer ready to use
-     */
-    private static synchronized ByteBuffer acquireDirectBuffer() {
-        ConcurrentLinkedQueue<ByteBuffer> threadPool = directBufferPool.get();
-        ByteBuffer buffer = threadPool.poll();
-        if (buffer == null) {
-            WolfSSLDebug.log(WolfSSLSession.class, WolfSSLDebug.Component.JNI,
-                WolfSSLDebug.INFO, 0,
-                () -> "Thread-local DirectByteBuffer pool empty, " +
-                "allocating new buffer");
-            buffer = ByteBuffer.allocateDirect(BUFFER_SIZE);
-        } else {
-            WolfSSLDebug.log(WolfSSLSession.class, WolfSSLDebug.Component.JNI,
-                WolfSSLDebug.INFO, 0,
-                () -> "Reusing DirectByteBuffer from thread-local pool, " +
-                "pool size: " + threadPool.size());
-            buffer.clear();
+    /* Allocate outside the lock if the pool is empty or the configured
+     * buffer size has changed. */
+    private static ByteBuffer acquireDirectBuffer(ArrayDeque<ByteBuffer> pool) {
+
+        ByteBuffer buffer;
+        int size = BUFFER_SIZE;
+
+        synchronized (pool) {
+            buffer = pool.poll();
         }
+
+        if (buffer == null || buffer.capacity() != size) {
+            WolfSSLDebug.log(WolfSSLSession.class, WolfSSLDebug.Component.JNI,
+                WolfSSLDebug.INFO, 0, () -> "Allocating direct buffer");
+            return ByteBuffer.allocateDirect(size);
+        }
+
         return buffer;
     }
 
-    /**
-     * Return a DirectByteBuffer to the thread-local pool for reuse.
-     *
-     * If the pool is full, the ByteBuffer will be garbage collected.
-     *
-     * @param buffer the buffer to return to the pool
-     */
-    private static void releaseDirectBuffer(ByteBuffer buffer) {
+    /* Wipe the used bytes outside the lock, even if the pool is full
+     * and we have to discard the buffer. */
+    private static void releaseDirectBuffer(ArrayDeque<ByteBuffer> pool,
+        ByteBuffer buffer, int used) {
 
-        if (buffer != null && buffer.isDirect()) {
+        wipeDirectBuffer(buffer, used);
 
-            /* Overwrite plaintext before pooling or discarding, done outside
-             * the pool lock so the full-capacity wipe does not serialize
-             * every read()/write() on the class monitor. */
-            wipeDirectBuffer(buffer);
-
-            synchronized (WolfSSLSession.class) {
-                ConcurrentLinkedQueue<ByteBuffer> threadPool =
-                    directBufferPool.get();
-
-                if (threadPool.size() < MAX_POOL_SIZE) {
-                    WolfSSLDebug.log(WolfSSLSession.class,
-                        WolfSSLDebug.Component.JNI, WolfSSLDebug.INFO, 0,
-                        () -> "Returning DirectByteBuffer to thread-local " +
-                        "pool, pool size: " + threadPool.size());
-                    threadPool.offer(buffer);
-                }
+        synchronized (pool) {
+            if (pool.size() < MAX_POOL_SIZE) {
+                pool.offer(buffer);
             }
         }
     }
@@ -607,6 +659,10 @@ public class WolfSSLSession {
     /* ------------------ native method declarations -------------------- */
 
     private native long newSSL(long ctx, boolean withIOPipe);
+    private native FileDescriptor setFdForPolling(long ssl, Socket sd,
+        FileDescriptor duplicate, boolean preRead);
+    private native void finishPolling(long ssl, boolean registered,
+        boolean preRead);
     private native int setFd(long ssl, Socket sd, int type);
     private native int setFd(long ssl, DatagramSocket sd, int type);
     private native int useCertificateFile(long ssl, String file, int format);
@@ -883,6 +939,166 @@ public class WolfSSLSession {
         }
     }
 
+    /**
+     * Check whether caller can set the session's socket file descriptor.
+     * Caller must hold {@code sslLock} from this check until fd is set.
+     *
+     * @throws IllegalStateException if the session has been freed or a socket
+     *         was registered for Java polling, even if polling has stopped
+     */
+    private void checkCanSetFd() {
+
+        if (this.sslPtr == 0) {
+            throw new IllegalStateException(
+                "WolfSSLSession object has been freed");
+        }
+
+        if (this.poller != null) {
+            throw new IllegalStateException("Socket already registered");
+        }
+    }
+
+    /**
+     * Register a connected Socket with a Java selector. wolfJSSE does this
+     * automatically for eligible sockets so virtual threads can wait for I/O
+     * outside native JNI.
+     * <p>
+     * Most wolfSSL JNI applications should use {@link #setFd(Socket)} for
+     * native polling. To wait in Java, use this method in place of setFd()
+     * before the first I/O op (TLS handshake, read, write).
+     * <p>
+     * After registration, TLS calls no longer wait for socket I/O. If
+     * {@link #getError(int)} returns {@code SSL_ERROR_WANT_READ} or
+     * {@code SSL_ERROR_WANT_WRITE}, pass that error to
+     * {@link #waitForIO(int, int)} and retry the same operation. For a
+     * normal close, call {@link #stopPolling()} before closing the Socket.
+     *
+     * @param socket  connected Socket
+     * @param onClose Pass null if the Socket stays open until polling stops.
+     *                If the poller detects a local Socket.close(), it cancels
+     *                pending waits and runs this callback on a background
+     *                thread. Signal the session owner to stop new TLS I/O
+     *                and call {@link #freeSSL()} once active I/O finishes.
+     *                Return promptly so other sockets can be cleaned up.
+     * @param preRead Pass null if no TLS bytes were read in advance.
+     *                Otherwise, on each call to receiveCallback(), copy up
+     *                to {@code sz} bytes from the remaining buffered data
+     *                into {@code buf} at offset 0 and return the count.
+     *                On the first call with no bytes left, return
+     *                {@link WolfSSL#WOLFSSL_CBIO_ERR_WANT_READ}. wolfSSL
+     *                then reads directly from the Socket.
+     * @return true on success, false if Java polling is unavailable for
+     *         this Socket. If false, configure I/O before starting TLS.
+     * @throws IllegalStateException if the session was freed or a Socket
+     *         was already registered, even if polling has stopped
+     * @throws IOException if registration fails
+     */
+    public boolean setFdForPolling(Socket socket, Runnable onClose,
+        WolfSSLIORecvCallback preRead) throws IOException {
+
+        FileDescriptor fd = null;
+        FileDescriptor duplicate = null;
+
+        if (!supportsJavaPolling()) {
+            return false;
+        }
+
+        boolean shared = onClose != null;
+        if (shared && socket.getClass() != Socket.class) {
+            return false;
+        }
+
+        synchronized (sslLock) {
+            checkCanSetFd();
+
+            if (shared) {
+                duplicate = new FileDescriptor();
+            }
+
+            fd = setFdForPolling(this.sslPtr, socket, duplicate,
+                preRead != null);
+            if (fd == null) {
+                return false;
+            }
+
+            try {
+                /* A concurrent close() can free the fd for reuse. */
+                if (shared && socket.isClosed()) {
+                    throw new SocketException("Socket is closed");
+                }
+                this.poller = new WolfSSLSocketPoller(fd, socket, onClose);
+
+            } catch (UnsupportedOperationException e) {
+                return false;
+
+            } finally {
+                finishPolling(this.sslPtr, this.poller != null,
+                    preRead != null);
+                if (this.poller == null) {
+                    this.pollSocketImpl = null;
+                }
+            }
+
+            if (preRead != null) {
+                this.internRecvSSLCb_array = preRead;
+                this.internRecvSSLCb_BB = null;
+            }
+
+            return true;
+        }
+    }
+
+    /**
+     * Wait in Java for the socket to become readable or writable. Call this
+     * method only after {@link #setFdForPolling(Socket, Runnable,
+     * WolfSSLIORecvCallback)} returns {@code true}.
+     *
+     * @param error   SSL_ERROR_WANT_READ or SSL_ERROR_WANT_WRITE
+     * @param timeout timeout in milliseconds, or zero for no limit
+     * @throws IllegalArgumentException if timeout is negative or error is
+     *         neither SSL_ERROR_WANT_READ nor SSL_ERROR_WANT_WRITE
+     * @throws SocketException if no socket was registered, polling stopped,
+     *         or the session was freed
+     * @throws IOException if the wait fails or times out
+     */
+    public void waitForIO(int error, int timeout) throws IOException {
+
+        if (error != WolfSSL.SSL_ERROR_WANT_READ &&
+            error != WolfSSL.SSL_ERROR_WANT_WRITE) {
+            throw new IllegalArgumentException("Unexpected error: " + error);
+        }
+        if (timeout < 0) {
+            throw new IllegalArgumentException("Negative timeout");
+        }
+
+        WolfSSLSocketPoller current = this.poller;
+        if (current == null) {
+            synchronized (stateLock) {
+                if (!this.active) {
+                    throw new SocketException("Socket is closed");
+                }
+            }
+            throw new SocketException("Socket not registered for polling");
+        }
+
+        current.await(error, timeout);
+    }
+
+    /**
+     * Cancel Java I/O waits and wait for deregistration. Call this before
+     * closing a registered Socket.
+     * <p>
+     * Cancellation is permanent for this session. Further calls to
+     * {@link #waitForIO(int, int)} throw SocketException and the session
+     * cannot use setFd() or setFdForPolling() again.
+     */
+    public void stopPolling() {
+
+        WolfSSLSocketPoller current = this.poller;
+        if (current != null) {
+            current.close();
+        }
+    }
 
     /**
      * Assigns a Socket file descriptor as the input/output facility for the
@@ -891,16 +1107,17 @@ public class WolfSSLSession {
      * @param sd Socket to be used as input/output facility.
      * @return   <code>SSL_SUCCESS</code> on success, otherwise
      *           <code>SSL_FAILURE</code>.
-     * @throws IllegalStateException WolfSSLContext has been freed
+     * @throws IllegalStateException if the session was freed or a Socket
+     *         was registered with setFdForPolling(), even if polling stopped
      * @see    #getFd()
      */
     public int setFd(Socket sd) throws IllegalStateException {
 
         int ret;
 
-        confirmObjectIsActive();
-
         synchronized (sslLock) {
+            checkCanSetFd();
+
             WolfSSLDebug.log(getClass(), WolfSSLDebug.Component.JNI,
                 WolfSSLDebug.INFO, this.sslPtr,
                 () -> "entered setFd(" + sd + ")");
@@ -925,14 +1142,15 @@ public class WolfSSLSession {
      * @param sd Socket to be used as input/output facility.
      * @return   <code>SSL_SUCCESS</code> on success, otherwise
      *           <code>SSL_FAILURE</code>.
-     * @throws IllegalStateException WolfSSLContext has been freed
+     * @throws IllegalStateException if the session was freed or a Socket
+     *         was registered with setFdForPolling(), even if polling stopped
      * @see    #getFd()
      */
     public int setFd(DatagramSocket sd) throws IllegalStateException {
 
-        confirmObjectIsActive();
-
         synchronized (sslLock) {
+            checkCanSetFd();
+
             WolfSSLDebug.log(getClass(), WolfSSLDebug.Component.JNI,
                 WolfSSLDebug.INFO, this.sslPtr,
                 () -> "entered setFd(" + sd + ")");
@@ -1290,8 +1508,10 @@ public class WolfSSLSession {
         int err = 0;
         int totalWritten = 0;
         int remaining = length;
+        int used = 0;
         long localPtr;
         ByteBuffer directBuffer = null;
+        ArrayDeque<ByteBuffer> pool = null;
 
         confirmObjectIsActive();
 
@@ -1301,10 +1521,12 @@ public class WolfSSLSession {
             localPtr = this.sslPtr;
         }
 
-        WolfSSLDebug.log(getClass(), WolfSSLDebug.Component.JNI,
-            WolfSSLDebug.INFO, localPtr,
-            () -> "entered write(offset: " + offset + ", length: " +
-            length + ", timeout: " + timeout + ")");
+        if (WolfSSLDebug.DEBUG_JNI) {
+            WolfSSLDebug.log(getClass(), WolfSSLDebug.Component.JNI,
+                WolfSSLDebug.INFO, localPtr,
+                () -> "entered write(offset: " + offset + ", length: " +
+                length + ", timeout: " + timeout + ")");
+        }
 
         if (data == null || offset < 0 || length < 0 ||
             (offset > (data.length - length))) {
@@ -1323,12 +1545,8 @@ public class WolfSSLSession {
             }
 
             /* Get a buffer from the pool */
-            directBuffer = acquireDirectBuffer();
-
-            WolfSSLDebug.log(getClass(),
-                WolfSSLDebug.Component.JNI, WolfSSLDebug.INFO, localPtr,
-                () -> "write() using thread-local ByteBuffer pool: pool size: " +
-                directBufferPool.get().size());
+            pool = bufferPool();
+            directBuffer = acquireDirectBuffer(pool);
 
             /* Write in chunks until all data is written or an error occurs.
              * The DirectByteBuffer size might be smaller than the data length,
@@ -1341,6 +1559,7 @@ public class WolfSSLSession {
                                          WolfSSL.MAX_RECORD_SIZE));
 
                 /* Copy data from user array to direct buffer */
+                used = Math.max(used, writeSize);
                 directBuffer.clear();
                 directBuffer.put(data, offset + totalWritten, writeSize);
                 directBuffer.flip();
@@ -1389,7 +1608,7 @@ public class WolfSSLSession {
         } finally {
             /* Return buffer to pool */
             if (directBuffer != null) {
-                releaseDirectBuffer(directBuffer);
+                releaseDirectBuffer(pool, directBuffer, used);
             }
         }
 
@@ -1398,10 +1617,12 @@ public class WolfSSLSession {
         final int finalErr = err;
         final int finalTotal = totalWritten;
 
-        WolfSSLDebug.log(getClass(), WolfSSLDebug.Component.JNI,
-            WolfSSLDebug.INFO, localPtr,
-            () -> "write() ret: " + finalRet + ", err: " + finalErr +
-                  ", totalWritten: " + finalTotal);
+        if (WolfSSLDebug.DEBUG_JNI) {
+            WolfSSLDebug.log(getClass(), WolfSSLDebug.Component.JNI,
+                WolfSSLDebug.INFO, localPtr,
+                () -> "write() ret: " + finalRet + ", err: " + finalErr +
+                      ", totalWritten: " + finalTotal);
+        }
 
         throwExceptionFromIOReturnValue(finalRet, "wolfSSL_write()");
 
@@ -1538,11 +1759,13 @@ public class WolfSSLSession {
         int ret;
         int err;
         int readSz = sz;
+        int used = 0;
         final int readOff = offset;
         final int tmpReadSz = sz;
         final int readTimeout = timeout;
         long localPtr;
         ByteBuffer directBuffer = null;
+        ArrayDeque<ByteBuffer> pool = null;
 
         confirmObjectIsActive();
 
@@ -1552,10 +1775,12 @@ public class WolfSSLSession {
             localPtr = this.sslPtr;
         }
 
-        WolfSSLDebug.log(getClass(), WolfSSLDebug.Component.JNI,
-            WolfSSLDebug.INFO, localPtr,
-            () -> "entered read(offset: " + readOff + ", sz: " + tmpReadSz +
-            ", timeout: " + readTimeout + ")");
+        if (WolfSSLDebug.DEBUG_JNI) {
+            WolfSSLDebug.log(getClass(), WolfSSLDebug.Component.JNI,
+                WolfSSLDebug.INFO, localPtr,
+                () -> "entered read(offset: " + readOff + ", sz: " + tmpReadSz +
+                ", timeout: " + readTimeout + ")");
+        }
 
         if (data == null || offset < 0 || sz < 0 ||
             (offset > (data.length - sz))) {
@@ -1574,12 +1799,8 @@ public class WolfSSLSession {
             }
 
             /* Get a buffer from the pool */
-            directBuffer = acquireDirectBuffer();
-
-            WolfSSLDebug.log(getClass(),
-                WolfSSLDebug.Component.JNI, WolfSSLDebug.INFO, localPtr,
-                () -> "read() using thread-local ByteBuffer pool: pool size: " +
-                directBufferPool.get().size());
+            pool = bufferPool();
+            directBuffer = acquireDirectBuffer(pool);
 
             /* Only read up to the size of the buffer or readSz,
              * whichever is smaller. */
@@ -1587,6 +1808,7 @@ public class WolfSSLSession {
 
             /* Use direct buffer for JNI call */
             directBuffer.limit(readSz);
+            used = readSz;
 
             /* Call native read with DirectByteBuffer */
             ret = read(localPtr, directBuffer, 0, readSz, false,
@@ -1599,6 +1821,15 @@ public class WolfSSLSession {
             }
 
             err = getError(ret);
+
+            /* wolfSSL_read() only copies plaintext on success. Clear the
+             * full requested range on unexpected errors. */
+            if (ret > 0) {
+                used = ret;
+            } else if (err == WolfSSL.SSL_ERROR_WANT_READ ||
+                       err == WolfSSL.SSL_ERROR_WANT_WRITE) {
+                used = 0;
+            }
 
         } catch (Exception e) {
 
@@ -1614,15 +1845,17 @@ public class WolfSSLSession {
 
             /* Return buffer to pool */
             if (directBuffer != null) {
-                releaseDirectBuffer(directBuffer);
+                releaseDirectBuffer(pool, directBuffer, used);
             }
         }
 
         final int finalRet = ret;
         final int finalErr = err;
-        WolfSSLDebug.log(getClass(), WolfSSLDebug.Component.JNI,
-            WolfSSLDebug.INFO, localPtr,
-            () -> "read() ret: " + finalRet + ", err: " + finalErr);
+        if (WolfSSLDebug.DEBUG_JNI) {
+            WolfSSLDebug.log(getClass(), WolfSSLDebug.Component.JNI,
+                WolfSSLDebug.INFO, localPtr,
+                () -> "read() ret: " + finalRet + ", err: " + finalErr);
+        }
 
         throwExceptionFromIOReturnValue(ret, "wolfSSL_read()");
 
@@ -1859,6 +2092,8 @@ public class WolfSSLSession {
                     WolfSSLDebug.INFO, this.sslPtr,
                     () -> "entered freeSSL()");
 
+                stopPolling();
+
                 /* free native resources */
                 freeSSL(this.sslPtr);
 
@@ -1867,6 +2102,16 @@ public class WolfSSLSession {
                 this.sslPtr = 0;
                 this.clientSNIRequested = null;
                 this.ctx = null;
+
+                /* Cached JSSE sessions can outlive the transport. */
+                this.poller = null;
+                this.pollSocketImpl = null;
+                this.internRecvSSLCb_array = null;
+                this.internSendSSLCb_array = null;
+                this.internRecvSSLCb_BB = null;
+                this.internSendSSLCb_BB = null;
+                this.ioReadCtx = null;
+                this.ioWriteCtx = null;
             }
         }
     }
@@ -5747,15 +5992,18 @@ public class WolfSSLSession {
     }
 
     /**
-     * Interrupt native I/O operations blocked inside select()/poll().
+     * Wake threads waiting for socket I/O so the session can close.
      *
-     * This is used by wolfJSSE when SSLSocket.close() is called, to wake up
-     * threads that are blocked in select()/poll().
+     * With Java polling, this permanently cancels current and future
+     * {@link #waitForIO(int, int)} calls. The session cannot use
+     * setFd() or setFdForPolling() again. Call {@link #stopPolling()}
+     * to wait for deregistration before closing the Socket.
      * <p>
-     * On Windows, threads already blocked in select() are not woken by this
-     * call, they wake when the socket is closed. After this call, read()
-     * and write() on this session throw SocketException without using the
-     * socket, and other select() waits return without waiting, except in
+     * With native polling, this wakes threads blocked in select()/poll().
+     * <p>
+     * On Windows, threads already in select() wake when the socket closes.
+     * Subsequent read() and write() calls throw SocketException without
+     * using the socket, and select() returns immediately except in
      * shutdownSSL().
      *
      * @return WolfSSL.SSL_SUCCESS on success, negative on error.
@@ -5773,6 +6021,11 @@ public class WolfSSLSession {
         WolfSSLDebug.log(getClass(), WolfSSLDebug.Component.JNI,
             WolfSSLDebug.INFO, this.sslPtr,
             () -> "entered interruptBlockedIO()");
+
+        WolfSSLSocketPoller current = this.poller;
+        if (current != null) {
+            current.cancel();
+        }
 
         return interruptBlockedIO(this.sslPtr);
     }

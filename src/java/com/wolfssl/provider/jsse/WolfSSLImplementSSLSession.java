@@ -1253,6 +1253,17 @@ public class WolfSSLImplementSSLSession extends ExtendedSSLSession {
     }
 
     /**
+     * Return the stapled OCSP responses for this session.
+     * ExtendedSSLSession added this method in Java 9.
+     *
+     * @return an empty list until wolfJSSE supports OCSP stapling
+     */
+    public List<byte[]> getStatusResponses() {
+        /* TODO: Return DER-encoded responses in certificate chain order. */
+        return Collections.emptyList();
+    }
+
+    /**
      * Return a list of all SNI server names of the requested Server Name
      * Indication (SNI) extension.
      *

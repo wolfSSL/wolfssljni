@@ -2203,16 +2203,19 @@ public class WolfSSLEngineHelper {
     }
 
     /**
-     * Start or continue handshake
+     * Set up the session and start the handshake.
      *
-     * Callers should not loop on WANT_READ/WRITE when used with SSLEngine.
+     * For SSLSocket, if getError() reports SSL_ERROR_WANT_READ or
+     * SSL_ERROR_WANT_WRITE, wait for socket I/O and resume with
+     * {@code continueHandshake()} to avoid repeating session setup. For
+     * SSLEngine, return control to the caller on WANT_READ or WANT_WRITE.
      *
-     * @param isSSLEngine specifies if this is being called by an SSLEngine
-     *                    or not.
+     * @param isSSLEngine 1 for SSLEngine, 0 for SSLSocket
      * @param timeout socket timeout (milliseconds) for connect(), or 0 for
      *                infinite/no timeout.
-     * @return WolfSSL.SSL_SUCCESS on success or either WolfSSL.SSL_FAILURE
-     *         or WolfSSL.SSL_HANDSHAKE_FAILURE on error
+     * @return WolfSSL.SSL_SUCCESS on completion, WolfSSL.SSL_HANDSHAKE_FAILURE
+     *         if session setup fails, or a native result to check with
+     *         getError() for pending I/O or failure
      *
      * @throws SSLException if setUseClientMode() has not been called or
      *                      on native socket error
@@ -2224,7 +2227,7 @@ public class WolfSSLEngineHelper {
     protected synchronized int doHandshake(int isSSLEngine, int timeout)
         throws SSLException, SocketTimeoutException, WolfSSLException {
 
-        int ret, err;
+        int ret;
         byte[] serverId = null;
         String hostAddress = null;
         String sessCacheHostname = this.hostname;
@@ -2298,37 +2301,45 @@ public class WolfSSLEngineHelper {
             }
         }
 
-        do {
-            /* call connect() or accept() to do handshake, looping on
-             * WANT_READ/WANT_WRITE errors in case underlying Socket is
-             * non-blocking */
-            try {
+        return continueHandshake(isSSLEngine, timeout);
+    }
+
+    /* Resume after socket I/O without repeating session setup. */
+    synchronized int continueHandshake(int isSSLEngine, int timeout)
+        throws SSLException, SocketTimeoutException, WolfSSLException {
+
+        int ret;
+        Object lock = this;
+
+        /* Between non-blocking socket steps another thread can inspect
+         * the handshake session. Take its monitor before the native lock,
+         * in the same order as session getters and callbacks. */
+        if ((isSSLEngine == 0) && WolfSSLSession.supportsVirtualThreads()) {
+            lock = this.session;
+        }
+
+        try {
+            synchronized (lock) {
                 if (this.clientMode) {
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "calling native wolfSSL_connect()");
-                    /* may throw SocketTimeoutException on socket timeout */
                     ret = this.ssl.connect(timeout);
-
-                    checkKeySize(ssl, this.clientMode);
-                } else {
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "calling native wolfSSL_accept()");
-                    ret = this.ssl.accept(timeout);
-
-                    checkKeySize(ssl, this.clientMode);
                 }
-                err = ssl.getError(ret);
-
-            } catch (SocketException e) {
-                /* SocketException may be thrown if native socket
-                 * select/poll() fails. Propogate errno back inside new
-                 * SSLException. */
-                throw new SSLException(e);
+                else {
+                    ret = this.ssl.accept(timeout);
+                }
             }
+            checkKeySize(this.ssl, this.clientMode);
 
-        } while (ret != WolfSSL.SSL_SUCCESS && isSSLEngine == 0 &&
-                 (err == WolfSSL.SSL_ERROR_WANT_READ ||
-                  err == WolfSSL.SSL_ERROR_WANT_WRITE));
+        } catch (SocketException e) {
+            throw new SSLException(e);
+        }
+
+        if ((ret != WolfSSL.SSL_SUCCESS) && (isSSLEngine == 0)) {
+            int err = this.ssl.getError(ret);
+            if (err == WolfSSL.SSL_ERROR_WANT_READ ||
+                err == WolfSSL.SSL_ERROR_WANT_WRITE) {
+                return ret;
+            }
+        }
 
         /* Update cached values in WolfSSLImplementSSLSession from
          * WolfSSLSession, in case that goes out of scope and is garbage

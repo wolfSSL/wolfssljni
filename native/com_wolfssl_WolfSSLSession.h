@@ -7,6 +7,10 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+#undef com_wolfssl_WolfSSLSession_DEFAULT_POOL_SIZE
+#define com_wolfssl_WolfSSLSession_DEFAULT_POOL_SIZE 16L
+#undef com_wolfssl_WolfSSLSession_DEFAULT_BUFFER_SIZE
+#define com_wolfssl_WolfSSLSession_DEFAULT_BUFFER_SIZE 17408L
 /*
  * Class:     com_wolfssl_WolfSSLSession
  * Method:    newSSL
@@ -14,6 +18,22 @@ extern "C" {
  */
 JNIEXPORT jlong JNICALL Java_com_wolfssl_WolfSSLSession_newSSL
   (JNIEnv *, jobject, jlong, jboolean);
+
+/*
+ * Class:     com_wolfssl_WolfSSLSession
+ * Method:    setFdForPolling
+ * Signature: (JLjava/net/Socket;Ljava/io/FileDescriptor;Z)Ljava/io/FileDescriptor;
+ */
+JNIEXPORT jobject JNICALL Java_com_wolfssl_WolfSSLSession_setFdForPolling
+  (JNIEnv *, jobject, jlong, jobject, jobject, jboolean);
+
+/*
+ * Class:     com_wolfssl_WolfSSLSession
+ * Method:    finishPolling
+ * Signature: (JZZ)V
+ */
+JNIEXPORT void JNICALL Java_com_wolfssl_WolfSSLSession_finishPolling
+  (JNIEnv *, jobject, jlong, jboolean, jboolean);
 
 /*
  * Class:     com_wolfssl_WolfSSLSession

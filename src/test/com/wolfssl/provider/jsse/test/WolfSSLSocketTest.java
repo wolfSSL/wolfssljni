@@ -36,8 +36,16 @@ import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.Collection;
 import java.util.ArrayList;
+import java.util.Random;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionHandler;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
@@ -45,6 +53,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -54,10 +63,15 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.FileInputStream;
 import java.io.ByteArrayInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
 import java.io.StringWriter;
 import java.io.PrintWriter;
+import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.net.Socket;
 import java.net.ServerSocket;
 import java.net.SocketAddress;
@@ -106,6 +120,7 @@ import java.security.cert.CertificateFactory;
 import java.security.PrivateKey;
 import java.security.KeyFactory;
 import java.security.spec.PKCS8EncodedKeySpec;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.io.BufferedInputStream;
 import java.util.Base64;
@@ -3021,7 +3036,7 @@ public class WolfSSLSocketTest {
      * super(), thus not setting up the file descriptor inside the
      * parent's SocketImpl class.
      */
-    private class ExtendedSocket extends Socket {
+    private static class ExtendedSocket extends Socket {
 
         private Socket internalSock = null;
 
@@ -3898,6 +3913,71 @@ public class WolfSSLSocketTest {
         }
     }
 
+    /* A failed bind must release the socket before TLS setup. */
+    @Test
+    public void testSocketCloseOnBindFailure() throws Exception {
+
+        InetAddress addr = InetAddress.getLoopbackAddress();
+        try (ServerSocket ss = WolfSSLTestFactory.createServerSocket(0)) {
+            int port = ss.getLocalPort();
+            assertThrows(SocketException.class, () ->
+                new WolfSSLSocket(null, null, null, true, addr, port,
+                    addr, port) {
+                    @Override
+                    public void close() throws IOException {
+                        super.close();
+                        assertTrue(isClosed());
+                    }
+                });
+        }
+    }
+
+    @Test
+    public void testSocketConnectAfterClose() throws Exception {
+
+        SSLContext ctx = tf.createSSLContext("TLS", ctxProvider);
+        Socket client = ctx.getSocketFactory().createSocket();
+        client.close();
+
+        try (ServerSocket ss = WolfSSLTestFactory.createServerSocket(0)) {
+            SocketAddress endpoint = new InetSocketAddress(
+                InetAddress.getLoopbackAddress(), ss.getLocalPort());
+            assertThrows(SocketException.class, () -> client.connect(endpoint));
+        }
+    }
+
+    @Test(timeout = 10000)
+    @SuppressWarnings("try") /* Close while connect() is blocked. */
+    public void testSocketCloseDuringConnect() throws Exception {
+
+        Assume.assumeTrue(WolfSSLSession.supportsVirtualThreads());
+        SSLContext ctx = tf.createSSLContext("TLS", ctxProvider);
+
+        try (ServerSocket ss = WolfSSLTestFactory.createServerSocket(0);
+             Socket client = ctx.getSocketFactory().createSocket()) {
+            SocketAddress endpoint = new InetSocketAddress(
+                InetAddress.getLoopbackAddress(), ss.getLocalPort());
+            FutureTask<SocketException> connect = new FutureTask<>(() ->
+                assertThrows(SocketException.class,
+                    () -> client.connect(endpoint, 5000)));
+            Thread connector = new Thread(connect);
+            connector.setDaemon(true);
+
+            /* Let TCP connect, then close before connectTransport() can
+             * acquire stateLock to update the TLS session. */
+            synchronized (field(client, "stateLock")) {
+                connector.start();
+                while (!client.isConnected() ||
+                    connector.getState() != Thread.State.BLOCKED) {
+                    assertFalse("connect() finished early", connect.isDone());
+                    Thread.sleep(1);
+                }
+                client.close();
+            }
+            connect.get(2, TimeUnit.SECONDS);
+        }
+    }
+
     @Test
     public void testSocketConnectException() throws Exception {
 
@@ -4481,6 +4561,1645 @@ public class WolfSSLSocketTest {
         socketReadTimeoutTest(true);
     }
 
+    /* Socket.close() calls isClosed() on JDK 8. Check that close() still
+     * closes the underlying TCP connection. */
+    @Test
+    @SuppressWarnings("try")
+    public void testDirectCloseReleasesTransport() throws Exception {
+
+        SSLContext ctx = tf.createSSLContext("TLS", ctxProvider);
+
+        try (ServerSocket ss = WolfSSLTestFactory.createServerSocket(0);
+             SSLSocket client = (SSLSocket)ctx.getSocketFactory().createSocket(
+                 InetAddress.getLoopbackAddress(), ss.getLocalPort());
+             Socket peer = ss.accept()) {
+            peer.setSoTimeout(2000);
+            client.close();
+
+            assertEquals(-1, peer.getInputStream().read());
+            assertNull(client.getEnabledProtocols());
+        }
+    }
+
+    /* Leave the handshake waiting for a reply to the ClientHello.
+     * A concurrent read() or write() can still time out or be interrupted. */
+    @Test
+    @SuppressWarnings("try") /* Close the peer to unblock the handshake. */
+    public void testAcceptedHandshakeWait() throws Exception {
+
+        SSLContext ctx = tf.createSSLContext("TLS", ctxProvider);
+        ExecutorService threads = Executors.newFixedThreadPool(2);
+
+        try (SSLServerSocket ss = WolfSSLTestFactory.createServerSocket(ctx, 0);
+             Socket peer = new Socket(InetAddress.getLoopbackAddress(),
+                 ss.getLocalPort());
+             SSLSocket tls = (SSLSocket)ss.accept()) {
+            tls.setUseClientMode(true);
+            InputStream in = tls.getInputStream();
+            OutputStream out = tls.getOutputStream();
+            peer.setSoTimeout(3000);
+
+            Future<?> handshake = SingleCarrier.startHandshake(threads, tls);
+            try {
+                assertTrue(peer.getInputStream().read() >= 0);
+
+                threads.submit(() -> {
+                    Thread.currentThread().interrupt();
+                    try {
+                        out.write(1);
+                        fail("Write ignored interrupt");
+                    } catch (SocketException expected) {
+                        assertTrue(Thread.interrupted());
+                    }
+
+                    tls.setSoTimeout(100);
+                    try {
+                        in.read();
+                        fail("Read ignored timeout");
+                    } catch (SocketTimeoutException expected) {
+                        /* The original handshake is still waiting. */
+                    }
+                    return null;
+                }).get(2, TimeUnit.SECONDS);
+
+                assertFalse(handshake.isDone());
+            } finally {
+                peer.close();
+            }
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testAbandonedSocketCleanup() throws Exception {
+
+        try {
+            Class.forName("java.lang.ref.Cleaner");
+        } catch (ClassNotFoundException e) {
+            Assume.assumeNoException(e);
+        }
+        checkAbandonedSocket(true);
+    }
+
+    @Test
+    public void testAbandonedPolledSocketCleanup() throws Exception {
+
+        Assume.assumeTrue(WolfSSLSession.supportsJavaPolling());
+        checkAbandonedSocket(false);
+    }
+
+    /* Keep the session and transport reachable, but abandon the wrapper. */
+    @SuppressWarnings("try") /* Close before checking for a leaked duplicate. */
+    private void checkAbandonedSocket(boolean autoClose) throws Exception {
+
+        SSLContext ctx = tf.createSSLContext("TLS", ctxProvider);
+        WolfSSLSocketFactory sf = (WolfSSLSocketFactory)ctx.getSocketFactory();
+        ExecutorService threads = Executors.newSingleThreadExecutor();
+
+        try (ServerSocket ss = WolfSSLTestFactory.createServerSocket(0);
+             SSLSocket peer = (SSLSocket)sf.createSocket(
+                 InetAddress.getLoopbackAddress(), ss.getLocalPort());
+             Socket raw = ss.accept()) {
+
+            SSLSocket socket = (SSLSocket)sf.createSocket(raw, null, autoClose);
+            socket.setSoTimeout(5000);
+            peer.setSoTimeout(5000);
+
+            /* The native ALPN callback must not keep the wrapper alive. */
+            socket.setHandshakeApplicationProtocolSelector(
+                (s, names) -> names.get(0));
+            if (socket.getHandshakeApplicationProtocolSelector() != null) {
+                SSLParameters params = peer.getSSLParameters();
+                params.setApplicationProtocols(new String[] { "h2" });
+                peer.setSSLParameters(params);
+            }
+
+            Future<?> handshake = SingleCarrier.startHandshake(threads, peer);
+            socket.startHandshake();
+            handshake.get(5, TimeUnit.SECONDS);
+
+            WolfSSLSession session = (WolfSSLSession)field(socket, "ssl");
+            Object poller = field(session, "poller");
+            assertNotNull(field(field(socket, "cleanup"), "entry"));
+            if (autoClose && WolfSSLSession.supportsVirtualThreads()) {
+                assertNotNull(field(socket, "bufferedIO"));
+            }
+
+            WeakReference<SSLSocket> ref = new WeakReference<>(socket);
+            socket = null;
+            awaitSocketCleanup(ref, session);
+
+            if (!autoClose) {
+                assertFalse(raw.isClosed());
+                Assume.assumeTrue("Socket duplication unavailable",
+                    poller != null);
+                assertNull(field(session, "poller"));
+                CompletableFuture<?> released =
+                    (CompletableFuture<?>)field(poller, "released");
+                assertTrue(released.isDone());
+
+                /* A leaked duplicate would keep the peer connected. */
+                raw.setSoLinger(true, 0);
+                raw.close();
+                SingleCarrier.expectPeerClose(peer);
+            }
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    private static void awaitSocketCleanup(WeakReference<SSLSocket> socket,
+        WolfSSLSession session) throws Exception {
+
+        /* Some VMs ignore System.gc(). Check that a collection ran. */
+        WeakReference<Object> control = new WeakReference<>(new Object());
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        do {
+            System.gc();
+            Thread.sleep(20);
+            try {
+                /* Check session state without entering native code. */
+                session.getIOReadCtx();
+            } catch (IllegalStateException freed) {
+                assertNull(socket.get());
+                return;
+            }
+        } while (System.nanoTime() < end);
+
+        Assume.assumeTrue("No garbage collection observed",
+            control.get() == null);
+        assertNull("SSLSocket still reachable", socket.get());
+        fail("Abandoned SSLSocket did not free its session");
+    }
+
+    private static Object field(Object obj, String name) throws Exception {
+
+        Field field = obj.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(obj);
+    }
+
+    @Test
+    public void testHandshakeCallbackClose() throws Exception {
+
+        SSLContext ctx = tf.createSSLContext("TLS", ctxProvider);
+        ExecutorService threads = Executors.newSingleThreadExecutor();
+        try (SSLServerSocket ss =
+            WolfSSLTestFactory.createServerSocket(ctx, 0)) {
+            boolean tested = SingleCarrier.checkCallbackClose(threads, ss,
+                ctx.getSocketFactory());
+            Assume.assumeTrue("ALPN selector unavailable", tested);
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    /* Both peers must make progress on a single carrier. Isolate the
+     * scheduler settings from other tests in this JVM. */
+    @Test
+    public void testVirtualThreadSocketIO() throws Exception {
+
+        Assume.assumeTrue(WolfSSLSession.supportsVirtualThreads());
+
+        runSingleCarrier(false);
+        if (WolfSSLSession.supportsJavaPolling()) {
+            runSingleCarrier(true);
+        }
+    }
+
+    private static void runSingleCarrier(boolean limited) throws Exception {
+
+        /* Exercise two selector groups or a single CPU. */
+        int cpus = (!limited && WolfSSLSession.supportsJavaPolling()) ?
+            SingleCarrier.SELECTOR_CPUS : 1;
+
+        /* Surefire can put the provider on the module path. */
+        String classPath = System.getProperty("java.class.path");
+        String modulePath = System.getProperty("jdk.module.path");
+        if (modulePath != null) {
+            classPath += java.io.File.pathSeparator + modulePath;
+        }
+
+        ProcessBuilder builder = new ProcessBuilder(
+            System.getProperty("java.home") + "/bin/java",
+            "--enable-preview", "--enable-native-access=ALL-UNNAMED",
+            "-XX:ActiveProcessorCount=" + cpus,
+            "-Djdk.virtualThreadScheduler.parallelism=1",
+            "-Djdk.virtualThreadScheduler.maxPoolSize=1",
+            /* Closing a retained transport must not need a common worker. */
+            "-Djava.util.concurrent.ForkJoinPool.common.parallelism=0",
+            "-Djava.library.path=" + System.getProperty("java.library.path"),
+            "-cp", classPath, SingleCarrier.class.getName());
+
+        if (limited) {
+            /* Keep SunEC for the SunJSSE ticket test on JDK 21. */
+            builder.command().add(1, "--limit-modules=java.se,jdk.crypto.ec");
+        }
+
+        /* Show scenario progress only if the child fails or stalls. */
+        Path progress = Files.createTempFile("wolfjsse-carrier-", ".log");
+        try {
+            builder.inheritIO().redirectOutput(progress.toFile());
+            Process child = builder.start();
+            try {
+                /* Let individual scenarios report their own timeouts first. */
+                assertTrue("SingleCarrier JVM exceeded the two-minute limit",
+                    child.waitFor(2, TimeUnit.MINUTES));
+                assertEquals(0, child.exitValue());
+            } finally {
+                if (child.isAlive()) {
+                    child.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
+                }
+            }
+        } catch (AssertionError e) {
+            Files.copy(progress, System.err);
+            throw e;
+        } finally {
+            Files.deleteIfExists(progress);
+        }
+    }
+
+    /* These tests close sockets early to check the peer and pending I/O. */
+    @SuppressWarnings("try")
+    public static class SingleCarrier {
+
+        private static final String SELECTOR = "wolfJSSE socket selector";
+        private static final int SELECTOR_CPUS = 8;
+        private static final long START = System.nanoTime();
+
+        /* The parent captures stdout and leaves stderr for JVM errors. */
+        private static void scenario(String name) {
+            long ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - START);
+            System.out.println("SingleCarrier [" + ms + " ms] " + name);
+        }
+
+        public static void main(String[] args) throws Exception {
+
+            scenario("setup, Java polling=" +
+                WolfSSLSession.supportsJavaPolling());
+            Security.insertProviderAt(new WolfSSLProvider(), 1);
+
+            SSLContext ctx = new WolfSSLTestFactory().createSSLContext(
+                "TLS", ctxProvider);
+            ExecutorService threads = (ExecutorService)Executors.class
+                .getMethod("newVirtualThreadPerTaskExecutor").invoke(null);
+            InetAddress host = InetAddress.getLoopbackAddress();
+            WolfSSLSocketFactory sf =
+                (WolfSSLSocketFactory)ctx.getSocketFactory();
+            byte[] payload = new byte[1024 * 1024];
+
+            new Random(460).nextBytes(payload);
+
+            try (SSLServerSocket ss = WolfSSLTestFactory.createServerSocket(
+                    ctx, 0)) {
+                ss.setSoTimeout(10000);
+                int port = ss.getLocalPort();
+
+                scenario("checkTimerStartup");
+                checkTimerStartup(threads, ss, sf);
+                scenario("checkCancellation");
+                checkCancellation(threads, sf);
+                scenario("checkHandshakeFailure");
+                checkHandshakeFailure(sf);
+                scenario("checkReadInterrupt");
+                checkReadInterrupt(threads, ss, sf);
+                scenario("checkCallbackClose");
+                checkCallbackClose(threads, ss, sf);
+                scenario("checkWriteCallbackClose");
+                checkWriteCallbackClose(threads, ss, sf);
+                scenario("checkReset, autoClose=true");
+                checkReset(threads, ss, sf, true, false);
+                scenario("checkReset, autoClose=false");
+                checkReset(threads, ss, sf, false, false);
+
+                /* Exchange the same data on direct and layered sockets. */
+                for (boolean layered : new boolean[] { false, true }) {
+                    scenario("data exchange, layered=" + layered);
+                    Future<Void> client = threads.submit(() -> {
+                        boolean streams = layered ||
+                            !WolfSSLSession.supportsJavaPolling();
+                        String ioField = streams ?
+                            "internRecvSSLCb_BB" : "poller";
+                        Object session;
+
+                        Socket raw = layered ? new Socket(host, port) :
+                            sf.createSocket(host, port);
+                        raw.setSendBufferSize(8192);
+
+                        try (SSLSocket tls = (SSLSocket)(layered ?
+                                sf.createSocket(raw, "localhost", port, true) :
+                                raw)) {
+                            tls.startHandshake();
+                            session = field(tls, "ssl");
+                            assertNotNull(field(session, ioField));
+                            assertEquals(!streams,
+                                field(session, "pollSocketImpl") != null);
+
+                            byte[] received = new byte[payload.length];
+                            new DataInputStream(tls.getInputStream())
+                                .readFully(received);
+                            tls.getOutputStream().write(received);
+                            if (layered) {
+                                checkWriteCache(field(tls, "bufferedIO"));
+                            }
+                        }
+
+                        /* A cached session must release its I/O state. */
+                        assertNull(field(session, ioField));
+                        assertNull(field(session, "pollSocketImpl"));
+                        assertNull(field(session, "internSendSSLCb_BB"));
+                        return null;
+                    });
+
+                    try (SSLSocket peer = (SSLSocket)ss.accept()) {
+                        /* With a layered client, hand the server socket
+                         * to a virtual thread after startHandshake(). */
+                        if (layered) {
+                            peer.startHandshake();
+                        }
+
+                        threads.submit(() -> {
+                            if (!layered) {
+                                peer.startHandshake();
+                            }
+                            peer.getOutputStream().write(payload);
+                            byte[] echo = new byte[payload.length];
+                            new DataInputStream(peer.getInputStream())
+                                .readFully(echo);
+                            assertArrayEquals(payload, echo);
+                            return null;
+                        }).get(10, TimeUnit.SECONDS);
+                        client.get(10, TimeUnit.SECONDS);
+                    }
+                }
+
+                scenario("checkWriteFailure, unchecked=false");
+                checkWriteFailure(threads, ss, sf, false);
+                scenario("checkWriteFailure, unchecked=true");
+                checkWriteFailure(threads, ss, sf, true);
+                scenario("checkOwnedAlert, interrupt=false");
+                checkOwnedAlert(threads, ss, sf, false, false);
+                scenario("checkOwnedAlert, interrupt=true");
+                checkOwnedAlert(threads, ss, sf, true, false);
+                scenario("checkStalledPlainWrite");
+                checkStalledPlainWrite(threads, ss, sf);
+                scenario("checkAlertFailure");
+                checkAlertFailure(threads, ss, sf);
+                scenario("checkBlockedAlert, autoClose=false, data=false");
+                checkBlockedAlert(threads, ss, sf, false, false);
+                scenario("checkBlockedAlert, autoClose=true, data=false");
+                checkBlockedAlert(threads, ss, sf, true, false);
+                scenario("checkBlockedAlert, autoClose=false, data=true");
+                checkBlockedAlert(threads, ss, sf, false, true);
+                scenario("checkBlockedAlert, autoClose=true, data=true");
+                checkBlockedAlert(threads, ss, sf, true, true);
+
+                scenario("checkQueuedTicket, autoClose=true");
+                checkQueuedTicket(threads, true);
+                scenario("checkQueuedTicket, autoClose=false");
+                checkQueuedTicket(threads, false);
+
+                scenario("checkClose");
+                boolean retainedFd = checkClose(threads, ss, sf);
+                if (retainedFd) {
+                    scenario("checkReset, pinned peer");
+                    checkReset(threads, ss, sf, false, true);
+                    scenario("checkPreRead, descriptor");
+                    checkPreRead(threads, sf, true, false);
+                }
+                scenario("checkPreRead, streams");
+                checkPreRead(threads, sf, false, false);
+                scenario("checkPreRead, interrupted streams");
+                checkPreRead(threads, sf, false, true);
+                scenario("checkBufferedSocket");
+                checkBufferedSocket(threads, sf);
+
+                if (!WolfSSLSession.supportsJavaPolling()) {
+                    return;
+                }
+
+                /* The next handshake must restart an idle selector. */
+                scenario("wait for idle selectors");
+                for (Thread thread : Thread.getAllStackTraces().keySet()) {
+                    if (thread.getName().equals(SELECTOR)) {
+                        thread.join(5000);
+                        assertFalse("Idle selector still running",
+                            thread.isAlive());
+                    }
+                }
+                scenario("checkHandshake");
+                checkHandshake(threads, ss, sf);
+            } finally {
+                threads.shutdownNow();
+            }
+        }
+
+        private static void checkWriteCache(Object io) throws Exception {
+
+            AtomicReferenceArray<?> cache =
+                (AtomicReferenceArray<?>)field(io, "cache");
+            boolean cached = false;
+
+            for (int i = 0; i < cache.length(); i++) {
+                ByteBuffer buf = (ByteBuffer)cache.get(i);
+                if (buf != null) {
+                    assertArrayEquals(new byte[buf.capacity()], buf.array());
+                    cached = true;
+                }
+            }
+
+            assertTrue("Expected a reusable write buffer", cached);
+        }
+
+        /* HTTP clients may cancel a handshake by closing the TCP socket. */
+        private static void checkCancellation(ExecutorService threads,
+            SSLSocketFactory sf) throws Exception {
+
+            InetAddress host = InetAddress.getLoopbackAddress();
+
+            try (ServerSocket ss = WolfSSLTestFactory.createServerSocket(0);
+                 Socket raw = new Socket(host, ss.getLocalPort());
+                 Socket peer = ss.accept();
+                 SSLSocket tls = (SSLSocket)sf.createSocket(raw,
+                     "localhost", ss.getLocalPort(), true)) {
+                tls.getOutputStream().write(new byte[0]);
+                assertEquals(0, tls.getInputStream().read(new byte[0]));
+                try {
+                    tls.getOutputStream().write(new byte[0], 1, 0);
+                    fail("Invalid range accepted");
+                } catch (IndexOutOfBoundsException expected) {
+                    assertNull(tls.getHandshakeSession());
+                }
+
+                Future<?> handshake = startHandshake(threads, tls);
+                peer.setSoTimeout(2000);
+                assertTrue(peer.getInputStream().read() >= 0);
+                assertPending(handshake);
+                raw.close();
+
+                try {
+                    handshake.get(2, TimeUnit.SECONDS);
+                    fail("Handshake succeeded on a closed transport");
+                } catch (ExecutionException expected) {
+                    assertTrue(expected.getCause() instanceof IOException);
+                }
+            }
+        }
+
+        private static void checkHandshakeFailure(SSLSocketFactory sf)
+            throws Exception {
+
+            try (ServerSocket ss = WolfSSLTestFactory.createServerSocket(0);
+                 Socket raw = new ExtendedSocket(new Socket(
+                     InetAddress.getLoopbackAddress(), ss.getLocalPort())) {
+                     @Override
+                     public OutputStream getOutputStream() {
+                         throw new IllegalArgumentException("Failed output");
+                     }
+                 };
+                 Socket peer = ss.accept();
+                 SSLSocket tls = (SSLSocket)sf.createSocket(raw,
+                     "localhost", ss.getLocalPort(), true)) {
+                try {
+                    tls.startHandshake();
+                    fail("Expected transport failure");
+                } catch (IllegalArgumentException expected) {
+                    assertTrue(raw.isClosed());
+                    assertNull(field(tls, "ssl"));
+                }
+            }
+        }
+
+        private static void awaitParked(Thread reader, Object poller)
+            throws Exception {
+
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (LockSupport.getBlocker(reader) != poller) {
+                assertTrue("Read did not park", System.nanoTime() < end);
+                Thread.sleep(1);
+            }
+        }
+
+        /* An interrupt cancels a virtual read. A platform reader keeps
+         * waiting for data and retains its interrupt status. */
+        private static void checkReadInterrupt(ExecutorService threads,
+            SSLServerSocket ss, SSLSocketFactory sf) throws Exception {
+
+            try (SSLSocket client = (SSLSocket)sf.createSocket(
+                    InetAddress.getLoopbackAddress(), ss.getLocalPort());
+                 SSLSocket server = (SSLSocket)ss.accept()) {
+                Future<?> handshake = startHandshake(threads, server);
+                InputStream in = client.getInputStream();
+
+                FutureTask<Integer> read = new FutureTask<>(() -> {
+                    Thread.currentThread().interrupt();
+                    int ret = in.read();
+                    assertTrue(Thread.currentThread().isInterrupted());
+                    return ret;
+                });
+
+                Thread platform = new Thread(read);
+                platform.start();
+                handshake.get(5, TimeUnit.SECONDS);
+                assertPending(read);
+
+                /* A parked reader leaves WANT_READ on the TLS session. */
+                client.setSoTimeout(250);
+                client.getOutputStream().write(new byte[0]);
+                client.setSoTimeout(0);
+                platform.interrupt();
+                assertPending(read);
+                server.getOutputStream().write(42);
+                assertEquals(42, (int)read.get(2, TimeUnit.SECONDS));
+
+                CompletableFuture<Thread> reader = new CompletableFuture<>();
+                Future<?> blocked = threads.submit(() -> {
+                    reader.complete(Thread.currentThread());
+                    try {
+                        in.read();
+                        fail("Interrupted read returned normally");
+                    } catch (SocketException expected) {
+                        assertTrue(Thread.currentThread().isInterrupted());
+                    }
+                    return null;
+                });
+
+                Thread virtual = reader.get(2, TimeUnit.SECONDS);
+                Object poller = field(field(client, "ssl"), "poller");
+
+                if (poller != null) {
+                    /* Simulate a writer between the close check and JNI. */
+                    awaitParked(virtual, poller);
+                    long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                    synchronized (field(client, "ioLock")) {
+                        virtual.interrupt();
+                        while (virtual.getState() != Thread.State.BLOCKED) {
+                            assertTrue("Abort did not wait for I/O",
+                                System.nanoTime() < end);
+                            Thread.sleep(1);
+                        }
+                        assertFalse(client.isClosed());
+                    }
+                } else {
+                    assertPending(blocked);
+                    virtual.interrupt();
+                }
+
+                blocked.get(2, TimeUnit.SECONDS);
+                assertTrue(client.isClosed());
+            }
+        }
+
+        /* Calling close() from getOutputStream() must not wait for the
+         * write() that called it. */
+        private static void checkWriteCallbackClose(ExecutorService threads,
+            SSLServerSocket ss, SSLSocketFactory sf) throws Exception {
+
+            int port = ss.getLocalPort();
+            AtomicReference<SSLSocket> closeOnWrite = new AtomicReference<>();
+
+            try (Socket raw = new Socket(
+                     InetAddress.getLoopbackAddress(), port) {
+                     @Override
+                     public OutputStream getOutputStream() throws IOException {
+                         SSLSocket tls = closeOnWrite.getAndSet(null);
+                         if (tls != null) {
+                             tls.close();
+                         }
+                         return super.getOutputStream();
+                     }
+                 };
+                 SSLSocket client = (SSLSocket)sf.createSocket(raw,
+                     "localhost", port, true);
+                 SSLSocket server = (SSLSocket)ss.accept()) {
+                Future<?> handshake = startHandshake(threads, server);
+                client.startHandshake();
+                handshake.get(5, TimeUnit.SECONDS);
+
+                client.setSoLinger(true, 4);
+                OutputStream out = client.getOutputStream();
+                closeOnWrite.set(client);
+                threads.submit(() -> {
+                    assertWriteRejected(out);
+                    return null;
+                }).get(2, TimeUnit.SECONDS);
+
+                assertNull(closeOnWrite.get());
+                assertTrue(client.isClosed());
+                assertTrue(raw.isClosed());
+            }
+        }
+
+        /* A callback can cancel its own handshake while JNI is active. */
+        private static boolean checkCallbackClose(ExecutorService threads,
+            SSLServerSocket ss, SSLSocketFactory sf) throws Exception {
+
+            try (SSLSocket client = (SSLSocket)sf.createSocket(
+                     InetAddress.getLoopbackAddress(), ss.getLocalPort());
+                 SSLSocket server = (SSLSocket)ss.accept()) {
+                AtomicBoolean cancelled = new AtomicBoolean();
+                server.setHandshakeApplicationProtocolSelector((s, names) -> {
+                    try {
+                        s.close();
+                        cancelled.set(true);
+                    } catch (IOException e) {
+                        throw new AssertionError(e);
+                    }
+                    return names.get(0);
+                });
+                if (server.getHandshakeApplicationProtocolSelector() == null) {
+                    return false;
+                }
+
+                client.setSoTimeout(5000);
+                server.setSoTimeout(5000);
+                SSLParameters params = client.getSSLParameters();
+                params.setApplicationProtocols(new String[] { "h2" });
+                client.setSSLParameters(params);
+
+                Future<?> handshake = startHandshake(threads, server);
+                try {
+                    client.startHandshake();
+                } catch (IOException expected) {
+                    /* The peer may see the cancellation first. */
+                    assertFalse(expected instanceof SocketTimeoutException);
+                }
+
+                try {
+                    handshake.get(5, TimeUnit.SECONDS);
+                    fail("Handshake completed after callback close");
+                } catch (ExecutionException e) {
+                    assertTrue(e.getCause() instanceof IOException);
+                    assertFalse(e.getCause() instanceof SocketTimeoutException);
+                }
+
+                assertTrue(cancelled.get());
+                assertTrue(server.isClosed());
+                assertNull(field(server, "ssl"));
+                return true;
+            }
+        }
+
+        /* The peer must see the TCP reset even when it pins the carrier
+         * needed by the local reader. */
+        private static void checkReset(ExecutorService threads,
+            SSLServerSocket ss, SSLSocketFactory sf, boolean autoClose,
+            boolean pinPeer) throws Exception {
+
+            int port = ss.getLocalPort();
+            InetAddress host = InetAddress.getLoopbackAddress();
+
+            try (Socket raw = new Socket(host, port);
+                 SSLSocket client = (SSLSocket)sf.createSocket(raw,
+                     "localhost", port, autoClose);
+                 SSLSocket peer = (SSLSocket)ss.accept()) {
+                Future<?> handshake = startHandshake(threads, peer);
+                client.startHandshake();
+                handshake.get(5, TimeUnit.SECONDS);
+                peer.setSoTimeout(2000);
+
+                Future<?> read = null;
+                Future<?> local = pinPeer ? startRead(threads, client) : null;
+                Object poller = field(field(pinPeer ? peer : client, "ssl"),
+                    "poller");
+                if (pinPeer) {
+                    assertNotNull(poller);
+                }
+
+                if (poller != null) {
+                    CompletableFuture<Thread> reader =
+                        new CompletableFuture<>();
+                    read = threads.submit(() -> {
+                        synchronized (ss) {
+                            reader.complete(Thread.currentThread());
+                            if (pinPeer) {
+                                expectPeerClose(peer);
+                            } else {
+                                try {
+                                    client.getInputStream().read();
+                                    fail("Expected socket closure");
+                                } catch (SocketException expected) {
+                                    /* The watcher cancelled the read. */
+                                }
+                            }
+                        }
+                        return null;
+                    });
+                    awaitParked(reader.get(2, TimeUnit.SECONDS), poller);
+                }
+
+                raw.setSoLinger(true, 0);
+                raw.close();
+
+                if (read != null) {
+                    read.get(2, TimeUnit.SECONDS);
+                }
+                if (local != null) {
+                    local.get(2, TimeUnit.SECONDS);
+                } else {
+                    expectPeerClose(peer);
+                }
+            }
+        }
+
+        private static void expectPeerClose(SSLSocket peer) {
+            try {
+                assertEquals(-1, peer.getInputStream().read());
+            } catch (SocketTimeoutException e) {
+                fail("TLS wrapper kept the TCP connection open");
+            } catch (IOException expected) {
+                /* A reset may surface as a socket or TLS error. */
+            }
+        }
+
+        private static Future<?> startHandshake(ExecutorService threads,
+            SSLSocket socket) {
+
+            return threads.submit(() -> {
+                socket.startHandshake();
+                return null;
+            });
+        }
+
+        private static void assertPending(Future<?> task) throws Exception {
+            try {
+                task.get(150, TimeUnit.MILLISECONDS);
+                fail("Operation completed while peer was idle");
+            } catch (TimeoutException expected) {
+                /* The caller will check completion after unblocking it. */
+            }
+        }
+
+        /* A queued writer must leave the stream free for the listener.
+         * Configuration changes must wait for handshake completion. */
+        private static void checkHandshake(ExecutorService threads,
+            SSLServerSocket ss, SSLSocketFactory sf) throws Exception {
+
+            try (SSLSocket client = (SSLSocket)sf.createSocket(
+                    InetAddress.getLoopbackAddress(), ss.getLocalPort());
+                 SSLSocket server = (SSLSocket)ss.accept()) {
+                OutputStream out = server.getOutputStream();
+                CompletableFuture<String> cipher = new CompletableFuture<>();
+
+                server.setHandshakeApplicationProtocolSelector((s, names) -> {
+                    s.getSupportedProtocols();
+
+                    /* Session inspection and the callback must agree on
+                     * lock order while the handshake is in JNI. */
+                    SSLSession live = s.getHandshakeSession();
+                    Thread observer = new Thread(() ->
+                        cipher.complete(live.getCipherSuite()));
+                    observer.start();
+                    try {
+                        s.getReceiveBufferSize();
+                        assertPending(cipher);
+                    } catch (Exception e) {
+                        throw new AssertionError(e);
+                    }
+                    live.getProtocol();
+                    return "h2";
+                });
+
+                boolean hasSelector =
+                    server.getHandshakeApplicationProtocolSelector() != null;
+                if (hasSelector) {
+                    SSLParameters params = client.getSSLParameters();
+                    params.setApplicationProtocols(new String[] { "h2" });
+                    client.setSSLParameters(params);
+                }
+
+                server.addHandshakeCompletedListener(event -> {
+                    try {
+                        out.write(1);
+                    } catch (IOException e) {
+                        throw new AssertionError(e);
+                    }
+                });
+
+                Future<?> handshake = startHandshake(threads, server);
+                while (server.getHandshakeSession() == null) {
+                    if (handshake.isDone()) {
+                        handshake.get();
+                        fail("Handshake finished before client started");
+                    }
+                    Thread.sleep(1);
+                }
+
+                /* A stray interrupt must not leave select() spinning. */
+                Thread selector = Thread.getAllStackTraces().keySet().stream()
+                    .filter(t -> t.getName().equals(SELECTOR))
+                    .findFirst().get();
+                selector.interrupt();
+
+                Future<?> writer = threads.submit(() -> {
+                    out.write(2);
+                    return null;
+                });
+                Future<?> update = threads.submit(() ->
+                    server.setNeedClientAuth(true));
+                Future<?> protocols = threads.submit(() ->
+                    server.setEnabledProtocols(server.getEnabledProtocols()));
+                Future<?> alpn = threads.submit(() -> ((WolfSSLSocket)server)
+                    .setHandshakeApplicationProtocolSelector(null));
+
+                /* The handshake must proceed even if another thread holds
+                 * the socket monitor while waiting in getSession(). */
+                FutureTask<Boolean> session = new FutureTask<>(() -> {
+                    synchronized (server) {
+                        return server.getSession().isValid();
+                    }
+                });
+                new Thread(session).start();
+
+                assertPending(session);
+                assertPending(update);
+                assertPending(protocols);
+                assertPending(alpn);
+                assertPending(writer);
+
+                client.startHandshake();
+                handshake.get(5, TimeUnit.SECONDS);
+                assertTrue(session.get(5, TimeUnit.SECONDS));
+                if (hasSelector) {
+                    assertNotNull(cipher.get(2, TimeUnit.SECONDS));
+                }
+                assertFalse(selector.isInterrupted());
+                writer.get(5, TimeUnit.SECONDS);
+                update.get(5, TimeUnit.SECONDS);
+                protocols.get(5, TimeUnit.SECONDS);
+                alpn.get(5, TimeUnit.SECONDS);
+                assertTrue(server.getNeedClientAuth());
+
+                int cpus = Runtime.getRuntime().availableProcessors();
+                if (cpus == SELECTOR_CPUS) {
+                    /* Server registered first. The third registration must
+                     * reuse its group while both groups are active. */
+                    Object first = selectorGroup(server);
+                    assertNotSame(first, selectorGroup(client));
+                    int port = ss.getLocalPort();
+                    try (Socket raw = new Socket(
+                             InetAddress.getLoopbackAddress(), port);
+                         SSLSocket layered = (SSLSocket)sf.createSocket(
+                             raw, "localhost", port, true);
+                         SSLSocket third = (SSLSocket)ss.accept()) {
+                        Future<?> next = startHandshake(threads, third);
+                        layered.startHandshake();
+                        next.get(5, TimeUnit.SECONDS);
+                        assertSame(first, selectorGroup(third));
+                    }
+                }
+            }
+        }
+
+        private static Object selectorGroup(SSLSocket socket) throws Exception {
+            return field(field(field(socket, "ssl"), "poller"), "group");
+        }
+
+        private static Future<?> startRead(ExecutorService threads,
+            SSLSocket socket) throws Exception {
+
+            Future<?> read = threads.submit(() -> {
+                try {
+                    assertEquals(-1, socket.getInputStream().read());
+                } catch (SocketException expected) {
+                    /* Closing the TLS wrapper cancels the read. */
+                }
+                return null;
+            });
+
+            assertPending(read);
+            return read;
+        }
+
+        private static void assertWriteRejected(OutputStream out)
+            throws IOException {
+
+            try {
+                out.write(1);
+                fail("Write succeeded after close or cancellation");
+            } catch (SocketException expected) {
+                /* Expected. */
+            }
+        }
+
+        /* Interrupting a pending write must also wake the TLS reader.
+         * Return whether layered sockets can use a private descriptor. */
+        private static boolean checkClose(ExecutorService threads,
+            SSLServerSocket ss, SSLSocketFactory sf) throws Exception {
+
+            int port = ss.getLocalPort();
+            InetAddress host = InetAddress.getLoopbackAddress();
+
+            try (Socket raw = new Socket(host, port);
+                 SSLSocket client = (SSLSocket)sf.createSocket(raw,
+                     "localhost", port, false);
+                 SSLSocket server = (SSLSocket)ss.accept()) {
+                client.setSendBufferSize(8192);
+                server.setReceiveBufferSize(8192);
+
+                Future<?> handshake = startHandshake(threads, server);
+                client.startHandshake();
+                handshake.get(5, TimeUnit.SECONDS);
+
+                Object poller = field(field(client, "ssl"), "poller");
+                Future<?> reader = startRead(threads, client);
+                Thread watcher = poller == null ? null :
+                    (Thread)field(field(poller, "group"), "watcher");
+
+                OutputStream out = client.getOutputStream();
+                CompletableFuture<Thread> writer = new CompletableFuture<>();
+                Future<?> write = threads.submit(() -> {
+                    writer.complete(Thread.currentThread());
+                    try {
+                        out.write(new byte[4 * 1024 * 1024]);
+                        fail("Write to silent peer succeeded");
+                    } catch (SocketException expected) {
+                        /* Interrupted while waiting for socket readiness. */
+                    }
+                    return null;
+                });
+
+                Thread thread = writer.get(2, TimeUnit.SECONDS);
+                assertPending(write);
+                thread.interrupt();
+                write.get(5, TimeUnit.SECONDS);
+
+                assertTrue(client.isClosed());
+                assertWriteRejected(out);
+                reader.get(2, TimeUnit.SECONDS);
+
+                /* Interrupting a JDK stream can close the socket itself. */
+                if (poller != null) {
+                    assertFalse(raw.isClosed());
+                    /* No watcher should outlive the last TLS wrapper. */
+                    assertNotNull(watcher);
+                    watcher.join(2000);
+                    assertFalse("Watcher still running", watcher.isAlive());
+                }
+
+                return poller != null;
+            }
+        }
+
+        private static Future<?> startIdleRead(ExecutorService threads,
+            SSLSocket server, SSLSocket client, Socket raw) throws Exception {
+
+            /* Expire partway through the fourth read slice, then retry. */
+            final int timeoutMs = 750;
+            server.setSoTimeout(timeoutMs);
+            long start = System.nanoTime();
+            try {
+                server.getInputStream().read();
+                fail("Retained read did not time out");
+            } catch (SocketTimeoutException expected) {
+                long elapsed = TimeUnit.NANOSECONDS.toMillis(
+                    System.nanoTime() - start);
+                assertTrue("Read took " + elapsed + " ms",
+                    elapsed >= timeoutMs - 1 && elapsed < 2 * timeoutMs);
+            }
+            assertEquals(timeoutMs, raw.getSoTimeout());
+
+            client.getOutputStream().write(73);
+            assertEquals(73, server.getInputStream().read());
+            server.setSoTimeout(0);
+
+            /* Let the idle reader outlast the close wait. */
+            Future<?> read = startRead(threads, server);
+            int maxSlice = (int)field(server, "MAX_READ_SLICE_MS");
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (raw.getSoTimeout() != maxSlice) {
+                assertTrue("Read did not back off", System.nanoTime() < end);
+                assertFalse(read.isDone());
+                Thread.sleep(10);
+            }
+
+            return read;
+        }
+
+        private static void assertCloseWait(SSLSocket socket, long start)
+            throws Exception {
+
+            int waitMs = (int)field(socket, "CLOSE_WAIT_MS");
+            assertTrue(System.nanoTime() - start >=
+                TimeUnit.MILLISECONDS.toNanos(waitMs));
+        }
+
+        /* After reading the supplied header, check that timeouts and close()
+         * still work and leave the caller's plaintext on the Socket. */
+        private static void checkPreRead(ExecutorService threads,
+            WolfSSLSocketFactory sf, boolean descriptor, boolean interrupt)
+            throws Exception {
+
+            InetAddress host = InetAddress.getLoopbackAddress();
+
+            try (ServerSocket ss = WolfSSLTestFactory.createServerSocket(0);
+                 Socket peer = new Socket(host, ss.getLocalPort());
+                 Socket raw = ss.accept();
+                 SSLSocket client = (SSLSocket)sf.createSocket(peer,
+                     "localhost", ss.getLocalPort(), false)) {
+                raw.setSendBufferSize(8192);
+                peer.setReceiveBufferSize(8192);
+
+                Future<?> handshake = startHandshake(threads, client);
+                byte[] header = new byte[WolfSSL.TLS_RECORD_HEADER_LEN];
+                new DataInputStream(raw.getInputStream()).readFully(header);
+
+                InputStream prefix = descriptor ?
+                    new ByteArrayInputStream(header) :
+                    new ByteArrayInputStream(header) {
+                        @Override
+                        public int available() {
+                            return 0;
+                        }
+                    };
+
+                try (SSLSocket server = (SSLSocket)sf.createSocket(raw,
+                        prefix, false)) {
+                    server.startHandshake();
+                    handshake.get(5, TimeUnit.SECONDS);
+
+                    Future<?> read = (!descriptor && !interrupt) ?
+                        startIdleRead(threads, server, client, raw) :
+                        startRead(threads, server);
+                    final int timeoutMs = 250;
+                    server.setSoTimeout(timeoutMs);
+
+                    if (descriptor) {
+                        OutputStream out = server.getOutputStream();
+                        try {
+                            out.write(new byte[4 * 1024 * 1024]);
+                            fail("Write to silent peer did not time out");
+                        } catch (SocketTimeoutException expected) {
+                            assertTrue(server.isClosed());
+                            assertWriteRejected(out);
+                        }
+                    } else {
+                        /* Switch to plaintext on close_notify. */
+                        Future<?> reply = threads.submit(() -> {
+                            assertEquals(-1, client.getInputStream().read());
+                            peer.getOutputStream().write(42);
+                            return null;
+                        });
+
+                        threads.submit(() -> {
+                            if (interrupt) {
+                                Thread.currentThread().interrupt();
+                                long start = System.nanoTime();
+                                server.close();
+                                assertTrue(Thread.interrupted());
+                                /* An idle read can outlast the close wait. */
+                                if (raw.getSoTimeout() != timeoutMs) {
+                                    assertCloseWait(server, start);
+                                }
+                            } else {
+                                synchronized (prefix) {
+                                    server.close();
+                                }
+                            }
+                            return null;
+                        }).get(2, TimeUnit.SECONDS);
+                        reply.get(2, TimeUnit.SECONDS);
+                        assertEquals(timeoutMs, raw.getSoTimeout());
+                    }
+                    read.get(2, TimeUnit.SECONDS);
+                }
+
+                assertFalse(raw.isClosed());
+                raw.setSoTimeout(2000);
+                if (descriptor) {
+                    peer.getOutputStream().write(42);
+                }
+                assertEquals(42, raw.getInputStream().read());
+            }
+        }
+
+        /* Flush the raw stream during handshake, application I/O and close.
+         * The retained reader must leave the peer's plaintext reply intact. */
+        private static void checkBufferedSocket(ExecutorService threads,
+            WolfSSLSocketFactory sf) throws Exception {
+
+            try (ServerSocket ss = WolfSSLTestFactory.createServerSocket(0);
+                 Socket raw = new Socket(InetAddress.getLoopbackAddress(),
+                     ss.getLocalPort()) {
+                     final OutputStream out = new BufferedOutputStream(
+                         super.getOutputStream());
+
+                     @Override
+                     public OutputStream getOutputStream() {
+                         return out;
+                     }
+                 };
+                 Socket peer = ss.accept();
+                 SSLSocket client = (SSLSocket)sf.createSocket(raw,
+                     "localhost", ss.getLocalPort(), false);
+                 SSLSocket server = (SSLSocket)sf.createSocket(peer,
+                     (InputStream)null, false)) {
+                raw.setSoTimeout(2000);
+                peer.setSoTimeout(2000);
+
+                Future<?> handshake = startHandshake(threads, server);
+                client.startHandshake();
+                handshake.get(5, TimeUnit.SECONDS);
+
+                client.getOutputStream().write(73);
+                assertEquals(73, server.getInputStream().read());
+
+                raw.setSoTimeout(500);
+                Future<?> read = startRead(threads, client);
+                client.close();
+                assertAlert(server);
+
+                peer.getOutputStream().write(42);
+                read.get(2, TimeUnit.SECONDS);
+                assertEquals(42, raw.getInputStream().read());
+            }
+        }
+
+        /* Close plain sockets while the timer is starting, first with a
+         * free worker and then with none. Keep the pool full to check how
+         * custom streams wait for a worker. */
+        private static void checkTimerStartup(ExecutorService threads,
+            SSLServerSocket ss, SSLSocketFactory sf) throws Exception {
+
+            Class<?> flush = Class.forName(WolfSSLSocket.class.getName() +
+                "$AlertFlushTask");
+            Field timerField = flush.getDeclaredField("timer");
+            Field poolField = flush.getDeclaredField("pool");
+            timerField.setAccessible(true);
+            poolField.setAccessible(true);
+
+            ScheduledThreadPoolExecutor timer =
+                (ScheduledThreadPoolExecutor)timerField.get(null);
+            ThreadPoolExecutor pool = (ThreadPoolExecutor)poolField.get(null);
+            ThreadFactory factory = timer.getThreadFactory();
+            RejectedExecutionHandler reject =
+                pool.getRejectedExecutionHandler();
+            int workers = pool.getMaximumPoolSize();
+            Semaphore release = new Semaphore(0);
+            CountDownLatch reserved = new CountDownLatch(1);
+            CompletableFuture<Void> startTimer = new CompletableFuture<>();
+
+            timer.setThreadFactory(task -> {
+                reserved.countDown();
+                startTimer.join();
+                return factory.newThread(task);
+            });
+
+            try {
+                FutureTask<Boolean> startup =
+                    new FutureTask<>(timer::prestartCoreThread);
+                new Thread(startup).start();
+                assertTrue(reserved.await(2, TimeUnit.SECONDS));
+
+                /* Leave one worker free to send the first alert. */
+                for (int i = 1; i < workers; i++) {
+                    pool.execute(release::acquireUninterruptibly);
+                }
+                checkOwnedAlert(threads, ss, sf, false, false);
+
+                /* Occupy the last worker. Let the timer start once the
+                 * pool rejects the next plain Socket write. */
+                scenario("checkTimerStartup, full pool");
+                assertTrue(pool.getQueue().offer(
+                    release::acquireUninterruptibly, 2, TimeUnit.SECONDS));
+                pool.setRejectedExecutionHandler((task, executor) -> {
+                    reject.rejectedExecution(task, executor);
+                    startTimer.complete(null);
+                });
+                checkOwnedAlert(threads, ss, sf, false, false);
+                assertTrue(startup.get(2, TimeUnit.SECONDS));
+
+                scenario("custom alert, no free worker");
+                checkAlertTimeout(threads, ss, sf);
+
+                /* Free a worker only after the custom write needs one. */
+                scenario("custom alert, worker becomes available");
+                pool.setRejectedExecutionHandler((task, executor) -> {
+                    reject.rejectedExecution(task, executor);
+                    release.release();
+                });
+                checkOwnedAlert(threads, ss, sf, false, true);
+            } finally {
+                release.release(workers);
+                startTimer.complete(null);
+                pool.setRejectedExecutionHandler(reject);
+                timer.setThreadFactory(factory);
+            }
+        }
+
+        /* SO_LINGER limits how long a custom stream waits for a worker. */
+        private static void checkAlertTimeout(ExecutorService threads,
+            SSLServerSocket ss, SSLSocketFactory sf) throws Exception {
+
+            int port = ss.getLocalPort();
+            int linger = 1;
+
+            /* A Socket subclass takes the custom stream path. */
+            try (Socket raw = new Socket(
+                     InetAddress.getLoopbackAddress(), port) { };
+                 SSLSocket client = (SSLSocket)sf.createSocket(
+                     raw, "localhost", port, true);
+                 SSLSocket server = (SSLSocket)ss.accept()) {
+                Future<?> handshake = startHandshake(threads, server);
+                client.startHandshake();
+                handshake.get(5, TimeUnit.SECONDS);
+
+                client.setSoLinger(true, linger);
+                threads.submit(() -> {
+                    long start = System.nanoTime();
+                    client.close();
+                    assertTrue("close() skipped the wait for a worker",
+                        System.nanoTime() - start >=
+                        TimeUnit.SECONDS.toNanos(linger));
+                    return null;
+                }).get(linger + 1, TimeUnit.SECONDS);
+                assertTrue(raw.isClosed());
+            }
+        }
+
+        /* EOF alone cannot distinguish close_notify from a dropped alert. */
+        private static void checkOwnedAlert(ExecutorService threads,
+            SSLServerSocket ss, SSLSocketFactory sf, boolean interrupt,
+            boolean custom) throws Exception {
+
+            int port = ss.getLocalPort();
+
+            try (Socket raw = new Socket(
+                     InetAddress.getLoopbackAddress(), port);
+                 SSLSocket client = (SSLSocket)sf.createSocket(
+                     custom ? new ExtendedSocket(raw) {
+                         @Override
+                         public OutputStream getOutputStream()
+                             throws IOException {
+                             assertFalse(WolfSSLSession.isVirtualThread());
+                             return super.getOutputStream();
+                         }
+                     } : raw, "localhost", port, true);
+                 SSLSocket server = (SSLSocket)ss.accept()) {
+                Future<?> handshake = startHandshake(threads, server);
+                client.startHandshake();
+                handshake.get(5, TimeUnit.SECONDS);
+
+                /* Keep shutdown tests independent of session resumption. */
+                client.getSession().invalidate();
+
+                /* Drain post-handshake traffic before checking for EOF. */
+                client.getOutputStream().write(7);
+                assertEquals(7, server.getInputStream().read());
+                server.getOutputStream().write(42);
+                assertEquals(42, client.getInputStream().read());
+
+                client.setSoLinger(true, 4);
+                threads.submit(() -> {
+                    if (interrupt) {
+                        Thread.currentThread().interrupt();
+                        client.close();
+                        assertTrue(Thread.interrupted());
+                    } else {
+                        /* The caller can pin the only carrier on JDK 21-23. */
+                        synchronized (ss) {
+                            client.close();
+                        }
+                    }
+                    return null;
+                }).get(2, TimeUnit.SECONDS);
+
+                assertTrue(raw.isClosed());
+                assertAlert(server);
+            }
+        }
+
+        private static void assertAlert(SSLSocket server) throws Exception {
+
+            server.setSoTimeout(2000);
+            assertEquals(-1, server.getInputStream().read());
+
+            WolfSSLSession session = (WolfSSLSession)field(server, "ssl");
+            assertTrue((session.getShutdown() &
+                WolfSSL.SSL_RECEIVED_SHUTDOWN) != 0);
+        }
+
+        /* Queue enough records to fill the send buffer during close(). */
+        private static void checkStalledPlainWrite(ExecutorService threads,
+            SSLServerSocket ss, SSLSocketFactory sf) throws Exception {
+
+            int port = ss.getLocalPort();
+
+            try (Socket raw = new Socket(
+                     InetAddress.getLoopbackAddress(), port);
+                 SSLSocket client = (SSLSocket)sf.createSocket(raw,
+                     "localhost", port, true);
+                 SSLSocket server = (SSLSocket)ss.accept()) {
+                raw.setSendBufferSize(8192);
+                server.setReceiveBufferSize(8192);
+
+                Future<?> handshake = startHandshake(threads, server);
+                client.startHandshake();
+                handshake.get(5, TimeUnit.SECONDS);
+                client.getSession().invalidate();
+
+                WolfSSLSession session = (WolfSSLSession)field(client, "ssl");
+                byte[] record = new byte[WolfSSL.MAX_RECORD_SIZE];
+                for (int i = 0; i < 128; i++) {
+                    assertEquals(record.length,
+                        session.write(record, 0, record.length, 0));
+                }
+
+                threads.submit(() -> {
+                    synchronized (ss) {
+                        client.close();
+                    }
+                    return null;
+                }).get(2, TimeUnit.SECONDS);
+                assertTrue(raw.isClosed());
+            }
+        }
+
+        /* If sending close_notify fails, close() should still return
+         * normally and leave the caller's Socket open. */
+        private static void checkAlertFailure(ExecutorService threads,
+            SSLServerSocket ss, SSLSocketFactory sf) throws Exception {
+
+            int port = ss.getLocalPort();
+
+            try (Socket raw = new Socket(
+                     InetAddress.getLoopbackAddress(), port);
+                 SSLSocket client = (SSLSocket)sf.createSocket(
+                     new ExtendedSocket(raw), "localhost", port, false);
+                 SSLSocket server = (SSLSocket)ss.accept()) {
+                Future<?> handshake = startHandshake(threads, server);
+                client.startHandshake();
+                handshake.get(5, TimeUnit.SECONDS);
+
+                raw.shutdownOutput();
+                threads.submit(() -> {
+                    /* A second virtual thread cannot run here on JDK 21. */
+                    synchronized (raw) {
+                        client.close();
+                    }
+                    return null;
+                }).get(2, TimeUnit.SECONDS);
+
+                client.close();
+                assertTrue(client.isClosed());
+                assertFalse(raw.isClosed());
+            }
+        }
+
+        /* Check both a stalled alert and an alert queued behind a write. */
+        private static void checkBlockedAlert(ExecutorService threads,
+            SSLServerSocket ss, SSLSocketFactory sf, boolean autoClose,
+            boolean data) throws Exception {
+
+            int port = ss.getLocalPort();
+            AtomicBoolean block = new AtomicBoolean();
+            CountDownLatch writing = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+
+            try (Socket raw = new ExtendedSocket(new Socket(
+                    InetAddress.getLoopbackAddress(), port)) {
+                    @Override
+                    public OutputStream getOutputStream() throws IOException {
+                        if (block.get()) {
+                            writing.countDown();
+                            try {
+                                release.await();
+                            } catch (InterruptedException e) {
+                                throw new SocketException("Write interrupted");
+                            }
+                        }
+                        return super.getOutputStream();
+                    }
+                };
+                SSLSocket client = (SSLSocket)sf.createSocket(raw,
+                    "localhost", port, autoClose);
+                SSLSocket server = (SSLSocket)ss.accept()) {
+                Future<?> handshake = startHandshake(threads, server);
+                client.startHandshake();
+                handshake.get(5, TimeUnit.SECONDS);
+
+                OutputStream out = client.getOutputStream();
+                if (autoClose) {
+                    /* Allow the second closer to finish before the write. */
+                    client.setSoLinger(true, data ? 4 : 1);
+                }
+                block.set(true);
+
+                Future<?> write = null;
+                if (data) {
+                    write = threads.submit(() -> {
+                        try {
+                            out.write(73);
+                        } catch (SocketException expected) {
+                            /* Check below that the data reached the peer. */
+                        }
+                        return null;
+                    });
+                    assertTrue(writing.await(2, TimeUnit.SECONDS));
+                }
+
+                Future<?> close = threads.submit(() -> {
+                    if (!autoClose && data) {
+                        /* The writer needs this carrier to finish. */
+                        synchronized (raw) {
+                            client.close();
+                        }
+                    } else if (!autoClose) {
+                        Thread.currentThread().interrupt();
+                        client.close();
+                        assertTrue(Thread.interrupted());
+                    } else {
+                        client.close();
+                    }
+                    return null;
+                });
+
+                try {
+                    assertTrue(writing.await(2, TimeUnit.SECONDS));
+                    if (!data && autoClose) {
+                        /* A stalled worker must not delay a healthy peer. */
+                        checkOwnedAlert(threads, ss, sf, false, false);
+                        /* Custom writes must stay off the only carrier. */
+                        checkOwnedAlert(threads, ss, sf, true, true);
+                    } else {
+                        if (!data) {
+                            /* The first closer needs this monitor to finish. */
+                            synchronized (client) {
+                                out.close();
+                            }
+                        }
+
+                        /* The writer can signal before the first close(). */
+                        while (data && autoClose && !close.isDone() &&
+                            !(boolean)field(client, "closeRequested")) {
+                            Thread.sleep(1);
+                        }
+
+                        Future<?> second = threads.submit(() -> {
+                            /* The first closer may need the only carrier. */
+                            synchronized (ss) {
+                                long start = System.nanoTime();
+                                out.close();
+                                if (!client.isClosed()) {
+                                    assertCloseWait(client, start);
+                                }
+                            }
+                            return null;
+                        });
+
+                        if (data && !autoClose) {
+                            /* close() can return while write() is blocked. */
+                            close.get(2, TimeUnit.SECONDS);
+                            assertFalse(write.isDone());
+                        }
+                        second.get(2, TimeUnit.SECONDS);
+                        release.countDown();
+                        close.get(2, TimeUnit.SECONDS);
+                        assertTrue(client.isClosed());
+
+                        server.setSoTimeout(2000);
+                        if (data) {
+                            write.get(2, TimeUnit.SECONDS);
+                            assertEquals(73, server.getInputStream().read());
+                        }
+                        assertAlert(server);
+                    }
+
+                    close.get(3, TimeUnit.SECONDS);
+                    client.close();
+                    assertEquals(autoClose, raw.isClosed());
+                } finally {
+                    release.countDown();
+                    raw.close();
+                }
+            }
+        }
+
+        /* Verify that close() caches a queued TLS 1.3 ticket on selectors
+         * and owned streams. Retained streams must leave the ticket unread. */
+        private static void checkQueuedTicket(ExecutorService threads,
+            boolean autoClose) throws Exception {
+
+            if (!WolfSSL.TLSv13Enabled() || !WolfSSL.sessionTicketEnabled() ||
+                Security.getProvider("SunJSSE") == null) {
+                return;
+            }
+
+            WolfSSLTestFactory tf = new WolfSSLTestFactory();
+            SSLContext server = tf.createSSLContext("TLSv1.3", "SunJSSE");
+            SSLSocketFactory sf = tf.createSSLContext("TLSv1.3", ctxProvider)
+                .getSocketFactory();
+
+            try (SSLServerSocket ss =
+                    WolfSSLTestFactory.createServerSocket(server, 0)) {
+                int port = ss.getLocalPort();
+                for (int i = 0; i < 2; i++) {
+                    try (Socket raw = new Socket(
+                             InetAddress.getLoopbackAddress(), port);
+                         SSLSocket peer = (SSLSocket)ss.accept();
+                         WolfSSLSocket client = (WolfSSLSocket)sf.createSocket(
+                             raw, "localhost", port, autoClose)) {
+                        peer.setEnabledProtocols(new String[] { "TLSv1.3" });
+                        Future<?> handshake = startHandshake(threads, peer);
+                        client.startHandshake();
+                        handshake.get(5, TimeUnit.SECONDS);
+                        assertEquals(i == 1, client.sessionResumed());
+                        if (i == 1) {
+                            break;
+                        }
+
+                        long end = System.nanoTime() +
+                            TimeUnit.SECONDS.toNanos(2);
+                        while (raw.getInputStream().available() == 0) {
+                            assertTrue("No ticket", System.nanoTime() < end);
+                            Thread.sleep(1);
+                        }
+
+                        Object poller = field(field(client, "ssl"), "poller");
+                        if (!autoClose && poller == null) {
+                            int queued = raw.getInputStream().available();
+                            client.close();
+                            assertTrue(raw.getInputStream().available() >=
+                                queued);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        private static void checkWriteFailure(ExecutorService threads,
+            SSLServerSocket ss, SSLSocketFactory sf, boolean unchecked)
+            throws Exception {
+
+            int port = ss.getLocalPort();
+            AtomicBoolean failOnce = new AtomicBoolean();
+
+            try (Socket raw = new ExtendedSocket(new Socket(
+                    InetAddress.getLoopbackAddress(), port)) {
+                    @Override
+                    public OutputStream getOutputStream() throws IOException {
+                        if (!failOnce.getAndSet(false)) {
+                            return super.getOutputStream();
+                        }
+
+                        return new OutputStream() {
+                            @Override
+                            public void write(int b) {
+                                fail("Expected a bulk write");
+                            }
+
+                            @Override
+                            public void write(byte[] b) throws IOException {
+                                if (unchecked) {
+                                    throw new IllegalArgumentException(
+                                        "Simulated failure");
+                                }
+                                throw new IOException("Simulated failure");
+                            }
+                        };
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        if (!isClosed()) {
+                            super.close();
+                            throw new IOException("Simulated close failure");
+                        }
+                    }
+                };
+                SSLSocket client = (SSLSocket)sf.createSocket(raw,
+                    "localhost", port, true);
+                SSLSocket server = (SSLSocket)ss.accept()) {
+                Future<?> handshake = startHandshake(threads, server);
+                client.startHandshake();
+                handshake.get(5, TimeUnit.SECONDS);
+
+                OutputStream out = client.getOutputStream();
+                Future<?> reader = startRead(threads, client);
+                failOnce.set(true);
+
+                try {
+                    out.write(1);
+                    fail("Write succeeded after ciphertext loss");
+                } catch (IOException | IllegalArgumentException e) {
+                    assertEquals(unchecked,
+                        e instanceof IllegalArgumentException);
+                    assertEquals("Simulated failure", e.getMessage());
+                    assertEquals(1, e.getSuppressed().length);
+                    assertEquals("Simulated close failure",
+                        e.getSuppressed()[0].getMessage());
+                }
+
+                assertTrue(client.isClosed());
+                assertTrue(raw.isClosed());
+                reader.get(2, TimeUnit.SECONDS);
+                assertWriteRejected(out);
+            }
+        }
+    }
+
     /* startHandshake() with setSoTimeout() set must throw
      * SocketTimeoutException when the peer accepts the TCP connection but
      * never answers the ClientHello. */
@@ -4687,6 +6406,44 @@ public class WolfSSLSocketTest {
             closeQuietly(server);
             closeQuietly(ss);
             es.shutdownNow();
+        }
+    }
+
+    /* A wrapped Socket may not support SO_LINGER. Still cache the client
+     * session and send close_notify. */
+    @Test(timeout = 60000)
+    @SuppressWarnings("try")
+    public void testSocketCloseLingerUnavailable() throws Exception {
+
+        Assume.assumeTrue(WolfSSL.TLSv12Enabled());
+        Assume.assumeFalse("true".equalsIgnoreCase(
+            Security.getProperty("wolfjsse.clientSessionCache.disabled")));
+
+        SSLContext ctx = tf.createSSLContext("TLSv1.2", ctxProvider);
+        ExecutorService threads = Executors.newSingleThreadExecutor();
+        try (SSLServerSocket ss = WolfSSLTestFactory.createServerSocket(ctx, 0);
+             Socket raw = new Socket(InetAddress.getLoopbackAddress(),
+                 ss.getLocalPort()) {
+                 @Override
+                 public int getSoLinger() throws SocketException {
+                     throw new SocketException("SO_LINGER unavailable");
+                 }
+             };
+             SSLSocket client = (SSLSocket)ctx.getSocketFactory().createSocket(
+                 raw, "localhost", ss.getLocalPort(), true);
+             SSLSocket server = (SSLSocket)ss.accept()) {
+
+            Future<?> handshake = SingleCarrier.startHandshake(threads, server);
+            client.startHandshake();
+            handshake.get(5, TimeUnit.SECONDS);
+
+            byte[] id = client.getSession().getId();
+            client.close();
+            assertNotNull("Client session missing after close()",
+                ctx.getClientSessionContext().getSession(id));
+            SingleCarrier.assertAlert(server);
+        } finally {
+            threads.shutdownNow();
         }
     }
 

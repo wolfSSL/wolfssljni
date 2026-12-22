@@ -21,22 +21,37 @@
 
 package com.wolfssl.provider.jsse;
 
+import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.function.BiFunction;
 import java.util.List;
 import java.util.Arrays;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.locks.ReentrantLock;
+import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.security.cert.CertificateEncodingException;
 
@@ -49,6 +64,8 @@ import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLException;
 
 import com.wolfssl.WolfSSL;
+import com.wolfssl.WolfSSLByteBufferIORecvCallback;
+import com.wolfssl.WolfSSLByteBufferIOSendCallback;
 import com.wolfssl.WolfSSLDebug;
 import com.wolfssl.WolfSSLException;
 import com.wolfssl.WolfSSLIOSendCallback;
@@ -63,6 +80,8 @@ import com.wolfssl.WolfSSLSession;
  *
  * @author wolfSSL
  */
+/* Cleaner tracks the socket without exposing it to the cleanup action. */
+@SuppressWarnings("this-escape")
 public class WolfSSLSocket extends SSLSocket {
 
     private WolfSSLAuthStore authStore = null;
@@ -71,15 +90,17 @@ public class WolfSSLSocket extends SSLSocket {
     private com.wolfssl.WolfSSLContext ctx = null;
 
     /* WOLFSSL reference, created in this class */
-    private WolfSSLSession ssl = null;
+    private volatile WolfSSLSession ssl = null;
+    private SocketCleanup cleanup;
     private WolfSSLParameters params = null;
     private WolfSSLEngineHelper EngineHelper = null;
 
     /* Alias which this socket loaded cert/key from, kept after close() */
-    private String localCertAlias = null;
+    private volatile String localCertAlias = null;
 
     private Socket socket = null;
     private boolean autoClose;
+    private boolean accepted;
 
     private WolfSSLInputStream inStream;
     private WolfSSLOutputStream outStream;
@@ -90,6 +111,7 @@ public class WolfSSLSocket extends SSLSocket {
     /* Set when close() starts tearing down this socket, so an I/O operation
      * still running at close() time frees the session when it exits. */
     private volatile boolean closeRequested = false;
+    private volatile boolean abortRequested;
 
     private ArrayList<HandshakeCompletedListener> hsListeners = null;
 
@@ -101,24 +123,41 @@ public class WolfSSLSocket extends SSLSocket {
     protected volatile boolean handshakeComplete = false;
     /** Connection to peer has closed */
     protected volatile boolean connectionClosed = false;
-    /** Flag representing if I/O callbacks have been set */
-    private boolean ioCallbacksSet = false;
-    /** Flag representing if native fd has been set */
-    private boolean fdSet = false;
 
-    /* lock for handshakInitCalled and handshakeComplete */
-    private final Object handshakeLock = new Object();
+    /* Select the I/O path by JDK support. An application can pass the
+     * socket to a virtual thread after the handshake. */
+    private static final boolean JAVA_IO =
+        WolfSSLSession.supportsVirtualThreads();
+    private static final boolean JAVA_POLL =
+        WolfSSLSession.supportsJavaPolling();
+    private volatile BufferedIO bufferedIO;
+
+    /* Save the error from transfer() separately for each stream. */
+    private int readError;
+    private int writeError;
+
+    /* Applications may hold the socket monitor during a handshake. */
+    private Object stateLock;
+    private ReentrantLock handshakeLock;
+    private final ReentrantLock closeLock = new ReentrantLock();
 
     /* protect read/write/connect/accept from multiple threads simultaneously
      * accessing WolfSSLSession object / WOLFSSL struct */
     private final Object ioLock = new Object();
 
     /* lock for get/set of SO timeout */
-    private final Object timeoutLock = new Object();
+    private Object timeoutLock;
 
-    /* lock and status for WolfSSLSocket initialization */
+    /* Limit each read() on a retained Socket so close() can stop it. */
+    private static final int READ_SLICE_MS = 100;
+    private static final int MAX_READ_SLICE_MS = 1000;
+    private static final int CLOSE_WAIT_MS = 200;
+    private static final int DEFAULT_ALERT_WAIT_MS = 100;
+
+    /* Application timeout to restore after read() */
+    private int savedTimeout = -1;
+
     private boolean isInitialized = false;
-    private final Object initLock = new Object();
 
     /** ALPN selector callback, if set */
     protected volatile
@@ -397,6 +436,26 @@ public class WolfSSLSocket extends SSLSocket {
     }
 
     /**
+     * Create a WolfSSLSocket for an accepted connection.
+     * Closing this SSLSocket also closes the underlying Socket.
+     *
+     * @param context WolfSSLContext to use with this SSLSocket
+     * @param authStore WolfSSLAuthStore to use with this SSLSocket
+     * @param params WolfSSLParameters to use with this SSLSocket
+     * @param clientMode true for TLS client mode, false for server mode
+     * @param s connected Socket accepted by WolfSSLServerSocket
+     *
+     * @throws IOException if s is not connected or initialization fails
+     */
+    WolfSSLSocket(com.wolfssl.WolfSSLContext context,
+        WolfSSLAuthStore authStore, WolfSSLParameters params,
+        boolean clientMode, Socket s) throws IOException {
+
+        this(context, authStore, params, clientMode, s, true);
+        this.accepted = true;
+    }
+
+    /**
      * Create new WolfSSLSocket object layered over an existing Socket.
      *
      * @param context WolfSSLContext to use with this SSLSocket
@@ -487,13 +546,8 @@ public class WolfSSLSocket extends SSLSocket {
             EngineHelper.setUseClientMode(false);
             this.isClientMode = false;
 
-            /* register custom receive callback to read consumed first */
             if (consumed != null) {
-                ConsumedRecvCallback recvCb = new ConsumedRecvCallback();
-                this.ssl.setIORecv(recvCb);
-                ConsumedRecvCtx recvCtx = new ConsumedRecvCtx(s, consumed);
-                this.ssl.setIOReadCtx(recvCtx);
-                this.ioCallbacksSet = true;
+                this.ssl.setIOReadCtx(new ConsumedRecvCtx(s, consumed));
             }
 
         } catch (WolfSSLException | WolfSSLJNIException e) {
@@ -508,161 +562,239 @@ public class WolfSSLSocket extends SSLSocket {
      */
     private void initSSL() throws WolfSSLException {
 
-        /* Initialize WolfSSLSession object, wraps WOLFSSL structure. */
-        ssl = new WolfSSLSession(ctx);
+        /* Older JDKs synchronize Socket.close() and getSoTimeout() on
+         * the Socket itself. Use the same lock for a direct SSLSocket. */
+        if (JAVA_IO || this.socket != null) {
+            this.stateLock = new Object();
+            this.timeoutLock = new Object();
+            this.handshakeLock = new ReentrantLock();
+        } else {
+            this.stateLock = this;
+            this.timeoutLock = this;
+        }
+
+        /* Java waits can be cancelled without an interrupt pipe. */
+        this.ssl = new WolfSSLSession(this.ctx, !JAVA_IO);
+        if (SocketCleanup.cleaner != null) {
+            this.cleanup = new SocketCleanup(this, this.ssl);
+        }
+
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "created new native WOLFSSL");
     }
 
+    /* Use Cleaner to free the native WOLFSSL if an unclosed SSLSocket
+     * becomes unreachable, even when finalization is disabled.
+     *
+     * JNI holds a global reference to the WolfSSLSession until freeSSL()
+     * runs. Register the SSLSocket with Cleaner and keep only the session
+     * here so the SSLSocket can be garbage collected.
+     *
+     * Normal close removes this cleanup action after freeing the session.
+     * If finalize() already freed the session, freeSSL() does nothing. */
+    private static final class SocketCleanup implements Runnable {
+
+        private static Object cleaner;
+        private static Method register;
+        private static Method clean;
+
+        private WolfSSLSession session;
+        private Object entry;
+
+        static {
+            try {
+                Class<?> type = Class.forName("java.lang.ref.Cleaner");
+                register = type.getMethod("register", Object.class,
+                    Runnable.class);
+                clean = Class.forName("java.lang.ref.Cleaner$Cleanable")
+                    .getMethod("clean");
+                cleaner = type.getMethod("create").invoke(null);
+            } catch (ReflectiveOperationException | SecurityException e) {
+                /* Java 8 uses finalize(). */
+            }
+        }
+
+        SocketCleanup(Socket owner, WolfSSLSession session) {
+
+            this.session = session;
+
+            try {
+                this.entry = register.invoke(cleaner, owner, this);
+            } catch (ReflectiveOperationException e) {
+                /* Fall back to finalize(). */
+            }
+        }
+
+        @Override
+        public void run() {
+            if (this.session != null) {
+                try {
+                    this.session.freeSSL();
+                } catch (Exception e) {
+                    /* JNI can also throw an undeclared WolfSSLException. */
+                    WolfSSLDebug.log(WolfSSLSocket.class, WolfSSLDebug.ERROR,
+                        () -> "freeSSL: " + e);
+                }
+            }
+        }
+
+        /* Clear the session first since clean() also invokes run(). */
+        void remove() {
+            this.session = null;
+            if (this.entry != null) {
+                try {
+                    clean.invoke(this.entry);
+                } catch (ReflectiveOperationException e) {
+                    /* The session was already freed. */
+                }
+            }
+        }
+    }
+
     /**
-     * Initialize this WolfSSLSocket.
-     *
-     * Internal method, should be called before any handshake, I/O, or
-     * other operations are conducted that would rely on a set up key/cert,
-     * file descriptor, or I/O callback.
-     *
-     * This logic is not included directly in WolfSSLSocket constructors
-     * to avoid possible 'this' escape before subclass is fully initialized
-     * when using 'this' from setFd().
+     * Load the socket credentials once while holding stateLock.
      *
      * @throws IOException if initialization fails
      */
     private void checkAndInitSSLSocket() throws IOException {
 
-        synchronized (initLock) {
-
-            /* If underlying Socket connected, set fd. Check before
-             * initialized flag, since we may have already initialized
-             * certs/keys but not fd in previous call */
-            if (!this.fdSet && isConnected()) {
-                try {
-                    setFd();
-                } catch (WolfSSLException e) {
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "Failed to set native fd, may try again later");
-                }
-            }
-
-            if (isInitialized) {
-                return;
-            }
-
-            try {
-                /* Load private key and cert chain from WolfSSLAuthStore */
-                if (EngineHelper != null) {
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "loading private key and cert chain");
-
-                    if (this.socket != null) {
-                        EngineHelper.loadKeyAndCertChain(this.socket, null);
-                    } else {
-                        EngineHelper.loadKeyAndCertChain(this, null);
-                    }
-                    this.localCertAlias = EngineHelper.getLocalCertAlias();
-
-                } else {
-                    throw new WolfSSLException(
-                        "EngineHelper null, cannot load key and cert chain");
-                }
-
-                isInitialized = true;
-
-            } catch (WolfSSLException | CertificateEncodingException |
-                     IOException e) {
-                throw new IOException(e);
-            }
-        }
-    }
-
-    /**
-     * Register I/O callbacks with native wolfSSL which use
-     * Input/OutputStream of the wrapped Socket object.
-     *
-     * Called by setFd() if ssl.setFd() fails to find or set the internal
-     * SocketImpl file descriptor.
-     *
-     * @throws WolfSSLException if this.socket is null or setting I/O
-     *                          callbacks or ctx fails
-     */
-    private void setIOCallbacks() throws WolfSSLException {
-
-        if (this.socket == null) {
-            throw new WolfSSLException(
-                "Internal Socket is null, unable to set I/O callbacks");
-        }
-
-        if (this.ioCallbacksSet) {
-            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                () -> "wolfSSL I/O callbacks already set, skipping");
+        if (isInitialized) {
             return;
         }
 
         try {
-            /* Register send callback and context */
-            SocketSendCallback sendCb = new SocketSendCallback();
-            this.ssl.setIOSend(sendCb);
-            SocketSendCtx writeCtx = new SocketSendCtx(this.socket);
-            this.ssl.setIOWriteCtx(writeCtx);
+            /* Load private key and cert chain from WolfSSLAuthStore */
+            if (EngineHelper != null) {
+                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                    () -> "loading private key and cert chain");
 
-            /* Register recv callback and context */
-            SocketRecvCallback recvCb = new SocketRecvCallback();
-            this.ssl.setIORecv(recvCb);
-            SocketRecvCtx readCtx = new SocketRecvCtx(this.socket);
-            this.ssl.setIOReadCtx(readCtx);
+                if (this.socket != null) {
+                    EngineHelper.loadKeyAndCertChain(this.socket, null);
+                } else {
+                    EngineHelper.loadKeyAndCertChain(this, null);
+                }
+                this.localCertAlias = EngineHelper.getLocalCertAlias();
 
-        } catch (WolfSSLJNIException e) {
-            throw new WolfSSLException(e);
+            } else {
+                throw new WolfSSLException(
+                    "EngineHelper null, cannot load key and cert chain");
+            }
+
+            isInitialized = true;
+
+        } catch (WolfSSLException | CertificateEncodingException |
+                 IOException e) {
+            throw new IOException(e);
         }
     }
 
-    private void setFd() throws IllegalArgumentException, WolfSSLException {
+    /* Callback that aborts the SSLSocket when the caller closes the
+     * underlying Socket.
+     *
+     * With autoClose=false, closing the Socket may not wake the selector
+     * waiting on a duplicate file descriptor. The poller cancels pending
+     * waits before running this callback. If I/O is still active, the
+     * last operation finishes the abort.
+     *
+     * Use a weak reference so the poller can hold this callback without
+     * keeping the SSLSocket alive. */
+    private static final class OwnerClose extends WeakReference<WolfSSLSocket>
+        implements Runnable {
 
-        int ret;
-
-        if (ssl == null) {
-            throw new IllegalArgumentException("WolfSSLSession object is null");
+        OwnerClose(WolfSSLSocket socket) {
+            super(socket);
         }
 
-        /* Synchronized on ioLock to prevent read/write/connect/accept calls
-         * from possibly being called before descriptor or I/O callbacks
-         * have been set */
-        synchronized (ioLock) {
-            if (this.socket == null) {
-                ret = ssl.setFd(this);
-                if (ret != WolfSSL.SSL_SUCCESS) {
-                    throw new WolfSSLException(
-                        "Failed to set native Socket fd");
-                }
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "registered SSLSocket(this) with native wolfSSL");
+        @Override
+        public void run() {
 
-            } else {
-                ret = ssl.setFd(this.socket);
-                if (ret != WolfSSL.SSL_SUCCESS) {
-                    /* Failed to find/set internal SocketImpl file descriptor.
-                     * Try using I/O callbacks instead with
-                     * Input/OutputStream */
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "Failed to set native SocketImpl fd, " +
-                        "trying I/O callbacks");
-
-                    setIOCallbacks();
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "registered underlying Socket with " +
-                        "wolfSSL I/O callbacks");
+            WolfSSLSocket socket = get();
+            if (socket != null) {
+                /* If I/O is active, the last operation finishes the abort. */
+                socket.abortRequested = true;
+                if (socket.activeOperations.get() == 0) {
+                    socket.closeQuietly(true, null);
                 }
-                else {
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "registered Socket(this.socket) with " +
-                        "native wolfSSL");
+            }
+        }
+    }
+
+    /* Choose the transport once, before the first handshake step. */
+    private void configureIO()
+        throws IOException, WolfSSLException, WolfSSLJNIException {
+
+        Socket transport = this;
+        ConsumedRecvCtx consumed = (ConsumedRecvCtx)this.ssl.getIOReadCtx();
+        boolean callerSupplied = false;
+        boolean reuseBuffers = true;
+        int ret;
+
+        if (this.socket != null) {
+            transport = this.socket;
+            callerSupplied = !this.accepted;
+            reuseBuffers = (transport.getClass() == Socket.class);
+        }
+
+        if (JAVA_IO) {
+            boolean usePolling = JAVA_POLL;
+
+            /* Poll a caller-supplied Socket only when autoClose is false.
+             * Otherwise let the JDK interrupt stream I/O on close(). */
+            if (callerSupplied && this.autoClose) {
+                usePolling = false;
+            }
+
+            /* A custom input stream may block or retain the read buffer. */
+            if (consumed != null && !consumed.inMemory) {
+                usePolling = false;
+                reuseBuffers = false;
+            }
+
+            if (usePolling) {
+                OwnerClose onClose = null;
+                ConsumedRecvCallback preRead = null;
+                boolean registered;
+
+                if (callerSupplied) {
+                    onClose = new OwnerClose(this);
+                }
+                if (consumed != null) {
+                    preRead = new ConsumedRecvCallback();
+                }
+
+                registered = this.ssl.setFdForPolling(transport, onClose,
+                    preRead);
+                if (registered) {
+                    return;
                 }
             }
 
-            /* Mark fd set */
-            this.fdSet = true;
+            /* Use the Socket streams when Java polling is unavailable. */
+            BufferedIO io = new BufferedIO(reuseBuffers);
+            io.consumed = consumed;
+            this.bufferedIO = io;
+            this.ssl.setIORecvByteBuffer(io);
+            this.ssl.setIOSendByteBuffer(io);
+            return;
         }
-    }
 
+        /* Keep native polling and the original callbacks on older JDKs. */
+        if (consumed != null) {
+            this.ssl.setIORecv(new ConsumedRecvCallback());
+        }
+        ret = this.ssl.setFd(transport);
+        if (ret == WolfSSL.SSL_SUCCESS || consumed != null) {
+            return;
+        }
+        if (this.socket == null) {
+            throw new WolfSSLException("Failed to set native Socket fd");
+        }
+
+        this.ssl.setIOSend(new SocketSendCallback());
+        this.ssl.setIOWriteCtx(new SocketSendCtx(this.socket));
+        this.ssl.setIORecv(new SocketRecvCallback());
+        this.ssl.setIOReadCtx(new SocketRecvCtx(this.socket));
+    }
 
     /**
      * Returns unique SocketChannel object assiciated with this socket.
@@ -777,8 +909,7 @@ public class WolfSSLSocket extends SSLSocket {
      * Gets the value of the SO_RCVBUF option for this socket.
      */
     @Override
-    public final synchronized int getReceiveBufferSize()
-        throws SocketException {
+    public final int getReceiveBufferSize() throws SocketException {
         if (this.socket != null) {
             return this.socket.getReceiveBufferSize();
         } else {
@@ -802,8 +933,7 @@ public class WolfSSLSocket extends SSLSocket {
      * Gets the value of the SO_SNDBUF option for this socket.
      */
     @Override
-    public final synchronized int getSendBufferSize()
-        throws SocketException {
+    public final int getSendBufferSize() throws SocketException {
         if (this.socket != null) {
             return this.socket.getSendBufferSize();
         } else {
@@ -866,11 +996,8 @@ public class WolfSSLSocket extends SSLSocket {
      */
     @Override
     public final boolean isClosed() {
-        if (this.socket != null) {
-            return this.socket.isClosed();
-        } else {
-            return super.isClosed();
-        }
+        return this.connectionClosed ||
+            (this.socket == null ? super.isClosed() : this.socket.isClosed());
     }
 
     /**
@@ -962,8 +1089,7 @@ public class WolfSSLSocket extends SSLSocket {
      * Sets the SO_RCVBUF option to the specified value for this Socket.
      */
     @Override
-    public final synchronized void setReceiveBufferSize(int size)
-        throws SocketException {
+    public final void setReceiveBufferSize(int size) throws SocketException {
         if (this.socket != null) {
             this.socket.setReceiveBufferSize(size);
         } else {
@@ -987,8 +1113,7 @@ public class WolfSSLSocket extends SSLSocket {
      * Sets the SO_SNDBUF option to the specified value for this Socket.
      */
     @Override
-    public final synchronized void setSendBufferSize(int size)
-        throws SocketException {
+    public final void setSendBufferSize(int size) throws SocketException {
         if (this.socket != null) {
             this.socket.setSendBufferSize(size);
         } else {
@@ -1059,7 +1184,7 @@ public class WolfSSLSocket extends SSLSocket {
      * @return array of supported cipher suite Strings
      */
     @Override
-    public synchronized String[] getSupportedCipherSuites() {
+    public String[] getSupportedCipherSuites() {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getSupportedCipherSuites()");
@@ -1076,16 +1201,14 @@ public class WolfSSLSocket extends SSLSocket {
      * @return array of enabled cipher suite Strings
      */
     @Override
-    public synchronized String[] getEnabledCipherSuites() {
+    public String[] getEnabledCipherSuites() {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getEnabledCipherSuites()");
 
-        if (this.isClosed()) {
-            return null;
+        synchronized (stateLock) {
+            return isClosed() ? null : EngineHelper.getCiphers();
         }
-
-        return EngineHelper.getCiphers();
     }
 
     /**
@@ -1101,22 +1224,19 @@ public class WolfSSLSocket extends SSLSocket {
      *         cipher suites unsupported by native wolfSSL
      */
     @Override
-    public synchronized void setEnabledCipherSuites(String[] suites)
+    public void setEnabledCipherSuites(String[] suites)
         throws IllegalArgumentException {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered setEnabledCipherSuites()");
 
-        if (this.isClosed()) {
+        /* Use a lambda to share locking and close checks across setters. */
+        updateHandshakeParameters(() -> {
+            EngineHelper.setCiphers(suites);
             WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                () -> "SSLSocket closed, not setting enabled cipher suites");
-            return;
-        }
-
-        /* sets cipher suite(s) to be used for connection */
-        EngineHelper.setCiphers(suites);
-        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-            () -> "enabled cipher suites set to: " + Arrays.toString(suites));
+                () -> "enabled cipher suites set to: " +
+                Arrays.toString(this.params.getCipherSuites()));
+        });
     }
 
     /**
@@ -1129,17 +1249,15 @@ public class WolfSSLSocket extends SSLSocket {
      *
      * @return String representating the application protocol negotiated
      */
-    public synchronized String getApplicationProtocol() {
+    public String getApplicationProtocol() {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getApplicationProtocol()");
 
-        /* If socket has been closed, return an empty string */
-        if (this.isClosed()) {
-            return "";
+        synchronized (stateLock) {
+            return isClosed() ? "" :
+                EngineHelper.getAlpnSelectedProtocolString();
         }
-
-        return EngineHelper.getAlpnSelectedProtocolString();
     }
 
     /**
@@ -1156,16 +1274,19 @@ public class WolfSSLSocket extends SSLSocket {
      *
      * @return String representating the application protocol negotiated
      */
-    public synchronized String getHandshakeApplicationProtocol() {
+    public String getHandshakeApplicationProtocol() {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getHandshakeApplicationProtocol()");
 
-        if (this.handshakeStarted && !this.handshakeComplete) {
-            return EngineHelper.getAlpnSelectedProtocolString();
-        }
+        synchronized (stateLock) {
+            if (!isClosed() && this.handshakeStarted &&
+                !this.handshakeComplete) {
+                return EngineHelper.getAlpnSelectedProtocolString();
+            }
 
-        return null;
+            return null;
+        }
     }
 
     /**
@@ -1174,7 +1295,7 @@ public class WolfSSLSocket extends SSLSocket {
      *
      * @return the callback function, or null if no callback has been set
      */
-    public synchronized BiFunction<SSLSocket,List<String>,String>
+    public BiFunction<SSLSocket,List<String>,String>
         getHandshakeApplicationProtocolSelector() {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
@@ -1203,8 +1324,16 @@ public class WolfSSLSocket extends SSLSocket {
      *
      * @param selector callback used to select ALPN protocol for handshake
      */
-    public synchronized void setHandshakeApplicationProtocolSelector(
-        BiFunction<SSLSocket,List<String>,String> selector) {
+    public void setHandshakeApplicationProtocolSelector(
+        BiFunction<SSLSocket, List<String>, String> selector) {
+
+        /* Use a lambda to share locking and close checks across setters. */
+        updateHandshakeParameters(() -> setAlpnSelector(selector));
+    }
+
+    /* Install the native ALPN callback before saving the Java selector. */
+    private void setAlpnSelector(
+        BiFunction<SSLSocket, List<String>, String> selector) {
 
         final int ret;
 
@@ -1212,11 +1341,9 @@ public class WolfSSLSocket extends SSLSocket {
             () -> "entered setHandshakeApplicationProtocolSelector()");
 
         if (selector != null) {
-            ALPNSelectCallback alpnCb = new ALPNSelectCallback();
-
             try {
-                /* Pass in SSLSocket Object for use inside callback */
-                ret = this.ssl.setAlpnSelectCb(alpnCb, this);
+                ret = this.ssl.setAlpnSelectCb(
+                    new ALPNSelectCallback(this), null);
                 if (ret != WolfSSL.SSL_SUCCESS) {
                     WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
                         () -> "Native setAlpnSelectCb() failed, ret = " + ret +
@@ -1247,30 +1374,25 @@ public class WolfSSLSocket extends SSLSocket {
         }
     }
 
-    /**
-     * Inner class that implement the ALPN select callback which is registered
-     * with our com.wolfssl.WolfSSLSession when
-     * setHandshakeApplicationProtocolSelector() has been called.
-     */
-    class ALPNSelectCallback implements WolfSSLALPNSelectCallback
-    {
+    /* The native session must not keep an abandoned socket alive. */
+    private static final class ALPNSelectCallback
+        extends WeakReference<WolfSSLSocket>
+        implements WolfSSLALPNSelectCallback {
+
+        ALPNSelectCallback(WolfSSLSocket socket) {
+            super(socket);
+        }
+
+        @Override
         public int alpnSelectCallback(WolfSSLSession ssl, String[] out,
             String[] in, Object arg) {
 
-            SSLSocket sock = (SSLSocket)arg;
+            WolfSSLSocket sock = get();
             List<String> peerProtos = new ArrayList<String>();
             final String selected;
 
-            if (alpnSelector == null) {
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "alpnSelector null inside ALPNSelectCallback");
+            if (sock == null || sock.alpnSelector == null) {
                 return WolfSSL.SSL_TLSEXT_ERR_NOACK;
-            }
-
-            if (!(arg instanceof SSLSocket)) {
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "alpnSelectCallback arg not type of SSLSocket");
-                return WolfSSL.SSL_TLSEXT_ERR_ALERT_FATAL;
             }
 
             if (in.length == 0) {
@@ -1285,7 +1407,7 @@ public class WolfSSLSocket extends SSLSocket {
             for (String s: in) {
                 peerProtos.add(s);
             }
-            selected = alpnSelector.apply(sock, peerProtos);
+            selected = sock.alpnSelector.apply(sock, peerProtos);
 
             if (selected == null) {
                 WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
@@ -1314,7 +1436,7 @@ public class WolfSSLSocket extends SSLSocket {
      * @return String array containing supported SSL/TLS protocols
      */
     @Override
-    public synchronized String[] getSupportedProtocols() {
+    public String[] getSupportedProtocols() {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getSupportedProtocols()");
@@ -1330,17 +1452,14 @@ public class WolfSSLSocket extends SSLSocket {
      * @return String array containing enabled protocols
      */
     @Override
-    public synchronized String[] getEnabledProtocols() {
+    public String[] getEnabledProtocols() {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getEnabledProtocols()");
 
-        if (this.isClosed()) {
-            return null;
+        synchronized (stateLock) {
+            return isClosed() ? null : EngineHelper.getProtocols();
         }
-
-        /* returns protocols versions enabled for this session */
-        return EngineHelper.getProtocols();
     }
 
     /**
@@ -1352,22 +1471,18 @@ public class WolfSSLSocket extends SSLSocket {
      *         protocols unsupported by native wolfSSL
      */
     @Override
-    public synchronized void setEnabledProtocols(String[] protocols)
+    public void setEnabledProtocols(String[] protocols)
         throws IllegalArgumentException {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered setEnabledProtocols()");
 
-        if (this.isClosed()) {
+        updateHandshakeParameters(() -> {
+            EngineHelper.setProtocols(protocols);
             WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                () -> "SSLSocket closed, not setting enabled protocols");
-            return;
-        }
-
-        /* sets protocol versions to be enabled for use with this session */
-        EngineHelper.setProtocols(protocols);
-        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-            () -> "enabled protocols set to: " + Arrays.toString(protocols));
+                () -> "enabled protocols set to: " +
+                Arrays.toString(this.params.getProtocols()));
+        });
     }
 
     /**
@@ -1382,11 +1497,9 @@ public class WolfSSLSocket extends SSLSocket {
      *
      * @param alpnProtos ALPN protocols, encoded as byte array vector
      */
-    public synchronized void setAlpnProtocols(byte[] alpnProtos) {
-
-        /* store protocol array in WolfSSLParameters, will push to WOLFSSL
-         * from EngineHelper */
-        EngineHelper.setAlpnProtocols(alpnProtos);
+    public void setAlpnProtocols(byte[] alpnProtos) {
+        updateHandshakeParameters(() ->
+            EngineHelper.setAlpnProtocols(alpnProtos));
     }
 
     /**
@@ -1399,8 +1512,10 @@ public class WolfSSLSocket extends SSLSocket {
      * @return byte array representation of selected protocol, starting with
      *         length byte. Length does not include length byte itself.
      */
-    public synchronized byte[] getAlpnSelectedProtocol() {
-        return EngineHelper.getAlpnSelectedProtocol();
+    public byte[] getAlpnSelectedProtocol() {
+        synchronized (stateLock) {
+            return isClosed() ? null : EngineHelper.getAlpnSelectedProtocol();
+        }
     }
 
     /**
@@ -1427,7 +1542,7 @@ public class WolfSSLSocket extends SSLSocket {
      *         Socket has not progressed enough to create the session
      */
     @Override
-    public synchronized SSLSession getSession() {
+    public SSLSession getSession() {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getSession()");
@@ -1466,7 +1581,10 @@ public class WolfSSLSocket extends SSLSocket {
             return createInvalidSession();
         }
 
-        return EngineHelper.getSession();
+        synchronized (stateLock) {
+            return this.connectionClosed ? createInvalidSession() :
+                EngineHelper.getSession();
+        }
     }
 
     /**
@@ -1480,16 +1598,15 @@ public class WolfSSLSocket extends SSLSocket {
      *         being negotiated with peer.
      */
     @Override
-    public synchronized SSLSession getHandshakeSession() {
+    public SSLSession getHandshakeSession() {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getHandshakeSession()");
 
-        if ((this.handshakeStarted == false) || this.isClosed()) {
-            return null;
+        synchronized (stateLock) {
+            return (!this.handshakeStarted || isClosed()) ? null :
+                EngineHelper.getSession();
         }
-
-        return EngineHelper.getSession();
     }
 
     /**
@@ -1503,7 +1620,7 @@ public class WolfSSLSocket extends SSLSocket {
      * @throws IllegalArgumentException when listener is null
      */
     @Override
-    public synchronized void addHandshakeCompletedListener(
+    public void addHandshakeCompletedListener(
         HandshakeCompletedListener listener) throws IllegalArgumentException {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
@@ -1514,11 +1631,13 @@ public class WolfSSLSocket extends SSLSocket {
                 "HandshakeCompletedListener is null");
         }
 
-        if (hsListeners == null) {
-            hsListeners = new ArrayList<HandshakeCompletedListener>();
-        }
+        synchronized (stateLock) {
+            if (hsListeners == null) {
+                hsListeners = new ArrayList<HandshakeCompletedListener>();
+            }
 
-        hsListeners.add(listener);
+            hsListeners.add(listener);
+        }
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
                 () -> "registered new HandshakeCompletedListener");
     }
@@ -1532,7 +1651,7 @@ public class WolfSSLSocket extends SSLSocket {
      *         been registered wit this Socket
      */
     @Override
-    public synchronized void removeHandshakeCompletedListener(
+    public void removeHandshakeCompletedListener(
         HandshakeCompletedListener listener) throws IllegalArgumentException {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
@@ -1543,11 +1662,13 @@ public class WolfSSLSocket extends SSLSocket {
                 "HandshakeCompletedListener is null");
         }
 
-        if (hsListeners != null) {
-            boolean removed = hsListeners.remove(listener);
-            if (removed == false) {
-                throw new IllegalArgumentException(
-                    "HandshakeCompletedListener not a registered listener");
+        synchronized (stateLock) {
+            if (hsListeners != null) {
+                boolean removed = hsListeners.remove(listener);
+                if (removed == false) {
+                    throw new IllegalArgumentException(
+                        "HandshakeCompletedListener not a registered listener");
+                }
             }
         }
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
@@ -1559,204 +1680,258 @@ public class WolfSSLSocket extends SSLSocket {
      *
      * @throws IOException if a network error occurs
      */
-    @SuppressWarnings("deprecation")
     @Override
-    public synchronized void startHandshake() throws IOException {
-        int ret;
-        int err = 0;
-        String errStr = "";
+    public void startHandshake() throws IOException {
+        runHandshake(false);
+    }
 
-        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-            () -> "entered startHandshake(), trying to get handshakeLock");
-
-        checkAndInitSSLSocket();
-
-        synchronized (handshakeLock) {
-            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                () -> "thread got handshakeLock (initHandshake)");
-
-            if (!this.isConnected()) {
-                throw new SocketException("Socket is not connected");
-            }
-
-            if (connectionClosed == true) {
-                throw new SocketException("Connection already shutdown");
-            }
-
-            if (handshakeComplete == true && getSession().isValid()) {
-                /* Handshake already finished:
-                 *   - Return early if session still valid.
-                 *   - Otherwise proceed with new handshake. */
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "handshake already finished, returning early");
-                return;
-            }
-
-            if (handshakeInitCalled == false) {
-                /* will throw SSLHandshakeException if session creation is
-                   not allowed */
-                EngineHelper.initHandshake(this);
-                handshakeInitCalled = true;
-            }
-
-            /* Mark handshake as started */
-            this.handshakeStarted = true;
-
-            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                () -> "thread exiting handshakeLock (initHandshake)");
-        }
-
-        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-            () -> "trying to get ioLock (handshake)");
-
-        synchronized (ioLock) {
-            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                () -> "thread got ioLock (handshake)");
-
-            try {
-                ret = EngineHelper.doHandshake(0, this.getSoTimeout());
-                err = ssl.getError(ret);
-                errStr = WolfSSL.getErrorString(err);
-
-            /* close socket if the handshake is unsuccessful */
-            } catch (SocketTimeoutException e) {
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "got socket timeout in doHandshake()");
-                close();
-                throw e;
-
-            } catch (SSLHandshakeException e){
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "got SSLHandshakeException in doHandshake()");
-                close();
-                throw e;
-
-            } catch (SSLException e) {
-                final int tmpErr = err;
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "native handshake failed in doHandshake(): " +
-                    "error code: " + tmpErr + ", TID " +
-                    Thread.currentThread().getId() + ")");
-                close();
-                throw e;
-
-            } catch (WolfSSLException e) {
-                /* close socket if the handshake is unsuccessful */
-                close();
-                throw new SSLException("Handshake failed: " + e.getMessage(), e);
-            }
-
-            if (ret != WolfSSL.SSL_SUCCESS) {
-                /* Save verify exception before close(), which nullifies
-                 * EngineHelper and would lose the stored exception */
-                Exception verifyEx = (EngineHelper != null) ?
-                    EngineHelper.getLastVerifyException() : null;
-                close();
-                SSLHandshakeException hse = new SSLHandshakeException(
-                    errStr + " (error code: " +
-                    err + ", TID " + Thread.currentThread().getId() + ")");
-                if (verifyEx != null) {
-                    hse.initCause(verifyEx);
-                }
-                throw hse;
-            }
-
-            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                () -> "thread exiting ioLock (handshake)");
-        }
-
-        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-            () -> "trying to get handshakeLock (handshakeComplete)");
-
-        synchronized (handshakeLock) {
-            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                () -> "thread got handshakeLock (handshakeComplete)");
-            /* Mark handshake completed, then wake read()/write() waiters so
-             * they stop waiting on the in-progress handshake */
-            handshakeComplete = true;
-            handshakeLock.notifyAll();
-        }
-
-        /* notify handshake completed listeners */
-        if (ret == WolfSSL.SSL_SUCCESS && hsListeners != null) {
-            HandshakeCompletedEvent event = new HandshakeCompletedEvent(
-                this, EngineHelper.getSession());
-
-            for (int i = 0; i < hsListeners.size(); i++) {
-                hsListeners.get(i).handshakeCompleted(event);
-            }
-        }
-        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-            () -> "completed SSL/TLS handshake, listeners notified");
-
-        /* print debug info about connection, if enabled */
-        if (EngineHelper.getSession() != null) {
-            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                () -> "SSL/TLS protocol version: " +
-                EngineHelper.getSession().getProtocol());
-            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                () -> "SSL/TLS cipher suite: " +
-                EngineHelper.getSession().getCipherSuite());
+    /* Treat the socket as closed as soon as a close or abort is requested.
+     * Active I/O may delay cleanup of the native session. */
+    private void checkOpen(String message) throws SocketException {
+        if (closeRequested || connectionClosed || abortRequested) {
+            throw new SocketException(message);
         }
     }
 
-    /**
-     * Block until any in-progress handshake finishes or the connection
-     * closes, bounded by SO_TIMEOUT, then report whether this thread must
-     * start the handshake itself. Called by stream read()/write() so native
-     * I/O is never dispatched while a handshake runs on the same WOLFSSL*.
-     * The start decision is made under handshakeLock together with the wait,
-     * so a handshake cannot slip in between. startHandshake() is left to the
-     * caller (after the lock is released) to avoid a lock-order inversion
-     * with close(), which takes the socket monitor before handshakeLock.
+    /* Before reading or writing application data, complete the initial
+     * handshake or wait for another thread to finish it. */
+    private void ensureHandshake() throws IOException {
+
+        checkOpen("Socket is closed");
+        if (this.handshakeComplete) {
+            return;
+        }
+
+        runHandshake(true);
+    }
+
+    /* For an implicit handshake from read() or write(), honor SO_TIMEOUT
+     * and thread interrupts while waiting for the lock. An explicit call
+     * to startHandshake() waits until the lock is available. */
+    private void lockHandshake(boolean implicit) throws IOException {
+
+        if (!implicit) {
+            handshakeLock.lock();
+            return;
+        }
+        if (handshakeLock.tryLock()) {
+            return;
+        }
+
+        int timeout = getSoTimeout();
+        try {
+            if (timeout == 0) {
+                handshakeLock.lockInterruptibly();
+            } else if (!handshakeLock.tryLock(timeout, TimeUnit.MILLISECONDS)) {
+                throw new SocketTimeoutException(
+                    "Timed out waiting for handshake");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new SocketException("Interrupted waiting for handshake");
+        }
+    }
+
+    /* Run one handshake at a time on this socket. Skip an implicit handshake
+     * if another thread completed it while we waited.
      *
-     * @return true if the caller should invoke startHandshake()
-     * @throws SocketException if the connection is already closed or the
-     *         wait is interrupted
-     * @throws SocketTimeoutException if SO_TIMEOUT elapses while waiting
-     * @throws IOException if SO_TIMEOUT cannot be read
-     */
-    private boolean waitForHandshakeThenCheckStart() throws IOException {
+     * Mark the handshake complete and release the locks before notifying
+     * listeners so they can call read() or write() on this socket. */
+    private void runHandshake(boolean implicit) throws IOException {
 
-        long remaining;
+        HandshakeCompletedListener[] listeners;
+        HandshakeCompletedEvent event;
 
-        /* Read SO_TIMEOUT before locking to keep lock order consistent. */
-        int soTimeout = getSoTimeout();
-        long endTime = (soTimeout > 0) ?
-            System.currentTimeMillis() + soTimeout : 0;
+        if (handshakeLock != null) {
+            lockHandshake(implicit);
+        }
 
-        synchronized (handshakeLock) {
-            if (this.connectionClosed == true) {
-                throw new SocketException("Connection already shutdown");
+        enterIOOperation();
+        try {
+            if (handshakeLock != null && !doHandshake(implicit)) {
+                return;
             }
 
-            while (this.handshakeStarted && !this.handshakeComplete &&
-                !this.connectionClosed) {
+            synchronized (stateLock) {
+                /* Direct sockets on older JDKs hold stateLock throughout. */
+                if (handshakeLock == null && !doHandshake(implicit)) {
+                    return;
+                }
 
-                try {
-                    if (soTimeout > 0) {
-                        remaining = endTime - System.currentTimeMillis();
-                        if (remaining <= 0) {
-                            throw new SocketTimeoutException(
-                                "Timed out waiting for handshake");
-                        }
-                        handshakeLock.wait(remaining);
-                    } else {
-                        handshakeLock.wait();
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new SocketException(
-                        "Interrupted waiting for handshake");
+                checkOpen("Connection already shutdown");
+                this.handshakeComplete = true;
+
+                /* Session getters can log while holding the session lock.
+                 * Call them before log() takes the debug lock. */
+                if (WolfSSLDebug.DEBUG) {
+                    SSLSession session = EngineHelper.getSession();
+                    String protocol = session.getProtocol();
+                    String cipher = session.getCipherSuite();
+                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                        () -> "SSL/TLS protocol version: " + protocol);
+                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                        () -> "SSL/TLS cipher suite: " + cipher);
+                }
+
+                if (hsListeners == null || hsListeners.isEmpty()) {
+                    return;
+                }
+
+                event = new HandshakeCompletedEvent(this,
+                    EngineHelper.getSession());
+                listeners = hsListeners.toArray(
+                    new HandshakeCompletedListener[hsListeners.size()]);
+            }
+        } finally {
+            if (handshakeLock != null) {
+                handshakeLock.unlock();
+            }
+            exitIOOperation();
+        }
+
+        for (HandshakeCompletedListener listener : listeners) {
+            listener.handshakeCompleted(event);
+        }
+    }
+
+    /* Perform the TLS handshake, retrying as the socket becomes ready for
+     * I/O. Only the thread that completes it returns true and notifies
+     * listeners.
+     *
+     * The implicit flag is true for read() or write() and false for
+     * startHandshake(). Skip an implicit handshake if another thread already
+     * completed the initial handshake. */
+    private boolean doHandshake(boolean implicit) throws IOException {
+
+        int err;
+        boolean first = true;
+
+        try {
+            synchronized (stateLock) {
+                if ((implicit && this.handshakeComplete) || !beginHandshake()) {
+                    return false;
                 }
             }
 
-            if (this.connectionClosed == true) {
-                throw new SocketException("Connection already shutdown");
+            /* With Java I/O, wait for the socket outside stateLock. */
+            do {
+                synchronized (stateLock) {
+                    err = handshakeStep(first);
+                }
+                first = false;
+            } while (retryIO(err, true, this.bufferedIO));
+
+            return true;
+
+        } catch (IOException | RuntimeException | Error e) {
+            if (this.handshakeStarted) {
+                closeQuietly(!(e instanceof IOException), e);
+            }
+            throw e;
+        }
+    }
+
+    /* Return false if the completed handshake still has a valid session.
+     * Otherwise, set up I/O and TLS parameters once under stateLock. */
+    private boolean beginHandshake() throws IOException {
+
+        if (!isConnected()) {
+            throw new SocketException("Socket is not connected");
+        }
+
+        checkOpen("Connection already shutdown");
+
+        if (this.handshakeComplete && getSession().isValid()) {
+            return false;
+        }
+
+        checkAndInitSSLSocket();
+        this.handshakeStarted = true;
+        if (!this.handshakeInitCalled) {
+            try {
+                configureIO();
+            } catch (WolfSSLException | WolfSSLJNIException e) {
+                throw new SSLException(e);
             }
 
-            return (this.handshakeComplete == false &&
-                this.handshakeStarted == false);
+            EngineHelper.initHandshake(this);
+            this.handshakeInitCalled = true;
+        }
+
+        return true;
+    }
+
+    /* Start or resume the native handshake. Return SSL_ERROR_NONE on success.
+     * WANT_READ and WANT_WRITE tell the caller which socket event to wait for
+     * before retrying. */
+    @SuppressWarnings("deprecation")
+    private int handshakeStep(boolean first) throws IOException {
+
+        checkOpen("Connection already shutdown");
+
+        int timeout = getSoTimeout();
+        int err;
+
+        /* A repeated handshake can overlap an established stream. */
+        synchronized (ioLock) {
+            int ret;
+
+            try {
+                ret = first ? EngineHelper.doHandshake(0, timeout) :
+                    EngineHelper.continueHandshake(0, timeout);
+            } catch (WolfSSLException e) {
+                throw new SSLException("Handshake failed: " +
+                    e.getMessage(), e);
+            }
+
+            if (ret == WolfSSL.SSL_SUCCESS) {
+                return WolfSSL.SSL_ERROR_NONE;
+            }
+            err = this.ssl.getError(ret);
+        }
+
+        if (err == WolfSSL.SSL_ERROR_WANT_READ ||
+            err == WolfSSL.SSL_ERROR_WANT_WRITE) {
+            return err;
+        }
+
+        SSLHandshakeException failure = new SSLHandshakeException(
+            WolfSSL.getErrorString(err) + " (error code: " + err +
+            ", TID " + Thread.currentThread().getId() + ")");
+        Exception cause = EngineHelper.getLastVerifyException();
+        if (cause != null) {
+            failure.initCause(cause);
+        }
+
+        throw failure;
+    }
+
+    /* Apply a handshake setting only while the socket is open. */
+    private void updateHandshakeParameters(Runnable update) {
+
+        ReentrantLock lock = null;
+
+        /* runHandshake() takes handshakeLock before stateLock. If this
+         * thread already holds stateLock, waiting for handshakeLock
+         * could cause a deadlock. */
+        if (handshakeLock != null && !Thread.holdsLock(stateLock)) {
+            lock = handshakeLock;
+            lock.lock();
+        }
+
+        try {
+            synchronized (stateLock) {
+                if (!closeRequested && !connectionClosed && !isClosed()) {
+                    update.run();
+                } else {
+                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                        () -> "SSLSocket closed, ignoring handshake setting");
+                }
+            }
+        } finally {
+            if (lock != null) {
+                lock.unlock();
+            }
         }
     }
 
@@ -1771,17 +1946,17 @@ public class WolfSSLSocket extends SSLSocket {
      *         after the handshake has begun
      */
     @Override
-    public synchronized void setUseClientMode(boolean mode)
-        throws IllegalArgumentException {
+    public void setUseClientMode(boolean mode) throws IllegalArgumentException {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered setUseClientMode()");
 
-        if (!this.isClosed()) {
-            EngineHelper.setUseClientMode(mode);
+        synchronized (stateLock) {
+            if (!this.isClosed()) {
+                EngineHelper.setUseClientMode(mode);
+            }
+            this.isClientMode = mode;
         }
-        this.isClientMode = mode;
-
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "socket client mode set to: " + mode);
     }
@@ -1792,12 +1967,14 @@ public class WolfSSLSocket extends SSLSocket {
      * @return true if in client mode, otherwise false for server mode
      */
     @Override
-    public synchronized boolean getUseClientMode() {
+    public boolean getUseClientMode() {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getUseClientMode()");
 
-        return this.isClientMode;
+        synchronized (stateLock) {
+            return this.isClientMode;
+        }
     }
 
     /**
@@ -1810,14 +1987,12 @@ public class WolfSSLSocket extends SSLSocket {
      * @param need true sets client auth requirement, otherwise false
      */
     @Override
-    public synchronized void setNeedClientAuth(boolean need) {
+    public void setNeedClientAuth(boolean need) {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered setNeedClientAuth(need: " + String.valueOf(need) + ")");
 
-        if (!this.isClosed()) {
-            EngineHelper.setNeedClientAuth(need);
-        }
+        updateHandshakeParameters(() -> EngineHelper.setNeedClientAuth(need));
     }
 
     /**
@@ -1827,18 +2002,14 @@ public class WolfSSLSocket extends SSLSocket {
      *         otherwise false
      */
     @Override
-    public synchronized boolean getNeedClientAuth() {
+    public boolean getNeedClientAuth() {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getNeedClientAuth()");
 
-        /* When socket is closed, EngineHelper gets set to null. Since we
-         * don't cache needClientAuth value, return false after closure. */
-        if (this.isClosed()) {
-            return false;
+        synchronized (stateLock) {
+            return !isClosed() && EngineHelper.getNeedClientAuth();
         }
-
-        return EngineHelper.getNeedClientAuth();
     }
 
     /**
@@ -1852,14 +2023,12 @@ public class WolfSSLSocket extends SSLSocket {
      *        false if client auth should be disabled
      */
     @Override
-    public synchronized void setWantClientAuth(boolean want) {
+    public void setWantClientAuth(boolean want) {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered setWantClientAuth(want: " + String.valueOf(want) + ")");
 
-        if (!this.isClosed()) {
-            EngineHelper.setWantClientAuth(want);
-        }
+        updateHandshakeParameters(() -> EngineHelper.setWantClientAuth(want));
     }
 
     /**
@@ -1873,18 +2042,14 @@ public class WolfSSLSocket extends SSLSocket {
      * @return true if Socket will request client auth, false otherwise
      */
     @Override
-    public synchronized boolean getWantClientAuth() {
+    public boolean getWantClientAuth() {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getWantClientAuth()");
 
-        /* When socket is closed, EngineHelper gets set to null. Since we
-         * don't cache wantClientAuth value, return false after closure. */
-        if (this.isClosed()) {
-            return false;
+        synchronized (stateLock) {
+            return !isClosed() && EngineHelper.getWantClientAuth();
         }
-
-        return EngineHelper.getWantClientAuth();
     }
 
     /**
@@ -1896,15 +2061,13 @@ public class WolfSSLSocket extends SSLSocket {
      * @param flag true to allow session creation, otherwise false
      */
     @Override
-    public synchronized void setEnableSessionCreation(boolean flag) {
+    public void setEnableSessionCreation(boolean flag) {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-            () -> "entered setEnableSessionCreation(flag: " +
-            String.valueOf(flag) + ")");
+            () -> "entered setEnableSessionCreation(flag: " + flag + ")");
 
-        if (!this.isClosed()) {
-            EngineHelper.setEnableSessionCreation(flag);
-        }
+        updateHandshakeParameters(() ->
+            EngineHelper.setEnableSessionCreation(flag));
     }
 
     /**
@@ -1913,16 +2076,14 @@ public class WolfSSLSocket extends SSLSocket {
      * @return true if this Socket can create new sessions, otherwise false
      */
     @Override
-    public synchronized boolean getEnableSessionCreation() {
+    public boolean getEnableSessionCreation() {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getEnableSessionCreation()");
 
-        if (this.isClosed()) {
-            return false;
+        synchronized (stateLock) {
+            return !isClosed() && EngineHelper.getEnableSessionCreation();
         }
-
-        return EngineHelper.getEnableSessionCreation();
     }
 
     /**
@@ -1930,13 +2091,13 @@ public class WolfSSLSocket extends SSLSocket {
      *
      * @param useTickets true to enable session tickets, otherwise false
      */
-    public synchronized void setUseSessionTickets(boolean useTickets) {
+    public void setUseSessionTickets(boolean useTickets) {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-            () -> "entered setUseSessionTickets(flag: " +
-            String.valueOf(useTickets) + ")");
+            () -> "entered setUseSessionTickets(flag: " + useTickets + ")");
 
-        EngineHelper.setUseSessionTickets(useTickets);
+        updateHandshakeParameters(() ->
+            EngineHelper.setUseSessionTickets(useTickets));
     }
 
     /**
@@ -1947,28 +2108,28 @@ public class WolfSSLSocket extends SSLSocket {
      * @throws IOException if InputStream is not able to be returned
      */
     @Override
-    public synchronized InputStream getInputStream() throws IOException {
+    public InputStream getInputStream() throws IOException {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getInputStream()");
 
-        checkAndInitSSLSocket();
+        synchronized (stateLock) {
+            if (closeRequested || isClosed()) {
+                throw new SocketException("Socket has been closed");
+            }
+            checkAndInitSSLSocket();
+            if (!isConnected()) {
+                throw new SocketException("Socket is not connected");
+            }
 
-        if (!this.isConnected()) {
-            throw new SocketException("Socket is not connected");
+            if (inStream == null) {
+                inStream = new WolfSSLInputStream(ssl, this);
+                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                    () -> "created WolfSSLInputStream");
+            }
+
+            return inStream;
         }
-
-        if (this.isClosed()) {
-            throw new IOException("Socket has been closed");
-        }
-
-        if (inStream == null) {
-            inStream = new WolfSSLInputStream(ssl, this);
-            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                () -> "created WolfSSLInputStream");
-        }
-
-        return inStream;
     }
 
     /**
@@ -1979,28 +2140,29 @@ public class WolfSSLSocket extends SSLSocket {
      * @throws IOException if OutputStream is not able to be returned
      */
     @Override
-    public synchronized OutputStream getOutputStream() throws IOException {
+    public OutputStream getOutputStream() throws IOException {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getOutputStream()");
 
-        checkAndInitSSLSocket();
+        synchronized (stateLock) {
+            if (closeRequested || isClosed()) {
+                throw new SocketException("Socket has been closed");
+            }
 
-        if (!this.isConnected()) {
-            throw new SocketException("Socket is not connected");
+            checkAndInitSSLSocket();
+            if (!isConnected()) {
+                throw new SocketException("Socket is not connected");
+            }
+
+            if (outStream == null) {
+                outStream = new WolfSSLOutputStream(ssl, this);
+                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                    () -> "created WolfSSLOutputStream");
+            }
+
+            return outStream;
         }
-
-        if (this.isClosed()) {
-            throw new IOException("Socket has been closed");
-        }
-
-        if (outStream == null) {
-            outStream = new WolfSSLOutputStream(ssl, this);
-            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                () -> "created WolfSSLOutputStream");
-        }
-
-        return outStream;
     }
 
     /**
@@ -2015,7 +2177,9 @@ public class WolfSSLSocket extends SSLSocket {
     public void setSoTimeout(int timeout) throws SocketException {
         /* timeoutLock synchronizes get/set of timeout */
         synchronized (timeoutLock) {
-            if (this.socket != null) {
+            if (this.savedTimeout >= 0 && timeout >= 0) {
+                this.savedTimeout = timeout;
+            } else if (this.socket != null) {
                 this.socket.setSoTimeout(timeout);
             } else {
                 super.setSoTimeout(timeout);
@@ -2034,6 +2198,9 @@ public class WolfSSLSocket extends SSLSocket {
     public int getSoTimeout() throws SocketException {
         /* timeoutLock synchronizes get/set of timeout */
         synchronized (timeoutLock) {
+            if (this.savedTimeout >= 0) {
+                return this.savedTimeout;
+            }
             if (this.socket != null) {
                 return this.socket.getSoTimeout();
             } else {
@@ -2051,13 +2218,15 @@ public class WolfSSLSocket extends SSLSocket {
      *
      * @param params SSLParameters to set for this SSLSocket object
      */
-    public synchronized void setSSLParameters(SSLParameters params) {
+    @Override
+    public void setSSLParameters(SSLParameters params) {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered setSSLParameters()");
 
         if (params != null) {
-            WolfSSLParametersHelper.importParams(params, this.params);
+            updateHandshakeParameters(() ->
+                WolfSSLParametersHelper.importParams(params, this.params));
         }
     }
 
@@ -2067,12 +2236,14 @@ public class WolfSSLSocket extends SSLSocket {
      * @return SSLParameters for this SSLSocket object.
      */
     @Override
-    public synchronized SSLParameters getSSLParameters() {
+    public SSLParameters getSSLParameters() {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered getSSLParameters()");
 
-        return WolfSSLParametersHelper.decoupleParams(this.params);
+        synchronized (stateLock) {
+            return WolfSSLParametersHelper.decoupleParams(this.params);
+        }
     }
 
     /**
@@ -2086,19 +2257,14 @@ public class WolfSSLSocket extends SSLSocket {
      * @throws SSLException if native JNI call fails or underlying
      *         WolfSSLSession has been freed
      */
-    public synchronized boolean sessionResumed() throws SSLException {
-        if (this.ssl != null) {
+    public boolean sessionResumed() throws SSLException {
+        synchronized (stateLock) {
             try {
-                int resume = this.ssl.sessionReused();
-                if (resume == 1) {
-                    return true;
-                }
+                return this.ssl != null && this.ssl.sessionReused() == 1;
             } catch (IllegalStateException | WolfSSLJNIException e) {
                 throw new SSLException(e);
             }
         }
-
-        return false;
     }
 
     /**
@@ -2114,9 +2280,13 @@ public class WolfSSLSocket extends SSLSocket {
      * Must be called for every successful enterIOOperation().
      */
     private void exitIOOperation() {
-        /* Free only on last op out and close() is pending, so ops that exit
-         * with others ongoing skip the socket monitor. */
-        if ((activeOperations.decrementAndGet() == 0) && closeRequested) {
+
+        /* Only the last I/O operation needs to finish a pending close(). */
+        if (activeOperations.decrementAndGet() != 0) {
+            return;
+        }
+
+        if (closeRequested) {
             try {
                 freeSSLIfInactive();
             } catch (IllegalStateException | WolfSSLJNIException |
@@ -2126,6 +2296,8 @@ public class WolfSSLSocket extends SSLSocket {
                 WolfSSLDebug.log(getClass(), WolfSSLDebug.ERROR,
                     () -> "exception freeing this.ssl on I/O exit: " + e);
             }
+        } else if (abortRequested && !connectionClosed) {
+            closeQuietly(true, null);
         }
     }
 
@@ -2133,11 +2305,11 @@ public class WolfSSLSocket extends SSLSocket {
      * Free the native session if close() was requested and nothing can still
      * use it: no threads in poll/select, streams closed, no active I/O op.
      * Releases the interruptFds[] pipe early instead of waiting for finalize().
-     * Takes socket monitor then ioLock (matching close()) to order the free
+     * Takes stateLock then ioLock (matching close()) to order the free
      * against other this.ssl readers and free at most once.
      *
      * May run on an I/O thread exiting read()/write(), where it can block
-     * briefly on the socket monitor behind a concurrent close().
+     * briefly on stateLock behind a concurrent close().
      *
      * Failures are left to the caller: close() reports them to the
      * application as IOException, the I/O exit path has no caller left to
@@ -2158,7 +2330,7 @@ public class WolfSSLSocket extends SSLSocket {
             return;
         }
 
-        synchronized (this) {
+        synchronized (stateLock) {
             synchronized (ioLock) {
                 if (this.ssl == null) {
                     closeRequested = false;
@@ -2168,7 +2340,8 @@ public class WolfSSLSocket extends SSLSocket {
                 /* Some thread could still be using the session. */
                 final int polled = this.ssl.getThreadsBlockedInPoll();
                 final int active = activeOperations.get();
-                final boolean streamsClosed = ioStreamsAreClosed();
+                final boolean streamsClosed =
+                    inStream == null && outStream == null;
                 if ((polled != 0) || !streamsClosed || (active != 0)) {
                     WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
                         () -> "deferring freeing this.ssl, poll: " +
@@ -2192,46 +2365,33 @@ public class WolfSSLSocket extends SSLSocket {
                 WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
                     () -> "freeing this.ssl from freeSSLIfInactive()");
                 this.ssl.freeSSL();
+                if (this.cleanup != null) {
+                    this.cleanup.remove();
+                    this.cleanup = null;
+                }
                 this.ssl = null;
+                this.bufferedIO = null;
                 closeRequested = false;
             }
         }
     }
 
     /**
-     * Internal private method to check if WolfSSLInputStream
-     * and WolfSSLOutputStream are closed.
-     *
-     * @return true if both streams are closed (or were not created/null),
-     * otherwise false if they were created and are still active.
-     */
-    private boolean ioStreamsAreClosed() {
-
-        if (this.inStream == null && this.outStream == null) {
-            return true;
-        }
-
-        if (this.inStream != null && !this.inStream.isClosed()) {
-            return false;
-        }
-
-        if (this.outStream != null && !this.outStream.isClosed()) {
-            return false;
-        }
-
-        return true;
-    }
-
-    /**
      * Closes this SSLSocket.
      *
-     * If this socket was created with an autoClose value set to true,
-     * this will also close the underlying Socket.
-     *
-     * If SO_LINGER is enabled with a non-zero timeout, this waits up to that
-     * many seconds for the TLS close_notify alert to be sent. Otherwise
-     * close_notify is sent without waiting.
-     *
+     * If autoClose is true, also close the underlying Socket. Otherwise
+     * finish all pending I/O before reusing the Socket. The last read()
+     * or write() may still need to send close_notify.
+     * <p>
+     * TLS shutdown is best effort. For native and selector I/O, a positive
+     * SO_LINGER limits the wait to send close_notify.
+     * <p>
+     * For Java streams, zero SO_LINGER skips the alert. With autoClose=true,
+     * positive SO_LINGER limits the combined wait for the current write and
+     * the alert. If linger is disabled, the limit is 100 ms. With
+     * autoClose=false, a stalled write can block indefinitely even with
+     * positive SO_LINGER.
+     * <p>
      * A native session free that fails is reported as IOException once this
      * socket is otherwise closed and its transport released. One deferred to
      * an I/O thread still running here cannot report back to this caller and
@@ -2240,246 +2400,581 @@ public class WolfSSLSocket extends SSLSocket {
      * @throws IOException upon error closing the connection
      */
     @Override
-    public synchronized void close() throws IOException {
+    public void close() throws IOException {
 
-        int ret;
-        boolean beforeObjectInit = false;
-        boolean handshakeFinished = false;
-        Exception freeException = null;
+        /* Release the Socket if its constructor fails before TLS setup. */
+        if (closeLock == null) {
+            super.close();
+            return;
+        }
 
-        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-            () -> "entered close()");
+        /* A callback in JNI still needs the session and descriptor. */
+        if (Thread.holdsLock(ioLock)) {
+            abortRequested = true;
+            if (!JAVA_IO && !closeRequested && !connectionClosed) {
+                WolfSSLSession session = this.ssl;
+                if (session != null) {
+                    session.interruptBlockedIO();
+                }
+            }
+            return;
+        }
 
-        /* Test if this is called before WolfSSLSocket object has initialized,
-         * meaning this is called directly from super(). If so, we skip
-         * TLS-specific shutdown since not relevant. */
+        /* A concurrent close() may need a lock held by this thread. */
+        BufferedIO io = this.bufferedIO;
+        boolean wait = true;
+
+        if (Thread.holdsLock(this) || Thread.holdsLock(stateLock)) {
+            wait = false;
+        } else if (io != null && io.sendLock.isHeldByCurrentThread()) {
+            wait = false;
+        }
+
+        close(false, wait);
+    }
+
+    /* A failed I/O operation or deferred abort must not wait for another
+     * close(). Preserve the original failure, if any. */
+    private void closeQuietly(boolean abort, Throwable cause) {
         try {
-            synchronized (handshakeLock) { }
-        } catch (NullPointerException e) {
-            beforeObjectInit = true;
+            close(abort, false);
+        } catch (IOException | RuntimeException e) {
+            if (cause != null && e != cause) {
+                cause.addSuppressed(e);
+            }
+        }
+    }
+
+    /* Limit the wait for a reader. A virtual thread in close() may also
+     * pin the only carrier available to a writer or another close(). */
+    private static boolean lockForClose(ReentrantLock lock, boolean reader) {
+
+        if (lock.tryLock()) {
+            return true;
+        }
+        if (!reader && !WolfSSLSession.isVirtualThread()) {
+            lock.lock();
+            return true;
         }
 
         try {
-            if (beforeObjectInit == false) {
-                /* Check if underlying Socket is still open before closing,
-                 * in case application calls SSLSocket.close() multiple times */
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "trying to get handshakeLock (close)");
+            return lock.tryLock(CLOSE_WAIT_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
 
-                synchronized (handshakeLock) {
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "thread got handshakeLock (close)");
+    /* Close the socket once, keeping the session alive through shutdown.
+     * If abort is true, skip TLS shutdown. If wait is false, return
+     * immediately when another thread is already closing this socket. */
+    private void close(boolean abort, boolean wait) throws IOException {
 
-                    if (this.connectionClosed == true ||
-                        (this.socket != null && this.socket.isClosed()) ||
-                        (this.socket == null && super.isClosed())) {
-                        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                            () -> "transport already closed, skipping TLS " +
-                            "shutdown exchange but continuing cleanup");
-                    }
-                    else {
-                        /* Get value of handshakeComplete while inside lock */
-                        handshakeFinished = this.handshakeComplete;
-                    }
-                }
+        WolfSSLSession session;
+        BufferedIO io;
+        boolean locked = false;
 
-                /* Mark close requested before waking I/O threads, so whichever
-                 * exits last frees the session */
-                closeRequested = true;
+        /* Save the interrupt status so a pending interrupt does not
+         * cancel socket I/O during close(). */
+        boolean interrupted = JAVA_IO && Thread.interrupted();
 
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "signaling any blocked I/O threads to wake up");
-                if (this.ssl != null) {
-                    ssl.interruptBlockedIO();
-                }
-
-                /* Try TLS shutdown procedure, only if handshake has finished */
-                if (ssl != null && handshakeFinished) {
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "shutting down SSL/TLS connection");
-
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "thread trying to get ioLock (shutdown)");
-
-                    synchronized (ioLock) {
-                        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                            () -> "thread got ioLock (shutdown)");
-
-                        if ((this.getUseClientMode() == true) &&
-                            (handshakeFinished == true)) {
-                            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                                () -> "saving WOLFSSL_SESSION into cache");
-                            if (EngineHelper != null) {
-                                EngineHelper.saveSession();
-                            }
-                        }
-                        else {
-                            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                                () -> "not saving WOLFSSL_SESSION into cache, " +
-                                "not client or handshake not complete");
-                        }
-
-                        try {
-                            /* Wait up to SO_LINGER seconds for close_notify
-                             * to be sent, since we are closing the socket.
-                             * shutdownSSL() takes milliseconds and treats 0
-                             * as no limit, so pass -1 to not wait when
-                             * SO_LINGER is disabled (-1) or 0. */
-                            final int linger;
-                            if (this.socket != null) {
-                                linger = this.socket.getSoLinger();
-                            } else {
-                                linger = super.getSoLinger();
-                            }
-                            ret = ssl.shutdownSSL(
-                                (linger > 0) ? (linger * 1000) : -1);
-
-                            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                                () -> "ssl.shutdownSSL() ret = " + ret);
-
-                        } catch (SocketException | SocketTimeoutException e) {
-                            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                                () -> "Exception while trying to " +
-                                "ssl.shutdownSSL(), ignore to finish cleanup");
-                        }
-
-                        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                            () -> "thread trying to get handshakeLock");
-
-                        synchronized (handshakeLock) {
-                            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                                () -> "thread got handshakeLock");
-
-                            /* Release native verify callback (JNI global) */
-                            if (this.EngineHelper != null) {
-                                this.EngineHelper.unsetVerifyCallback();
-                            }
-
-                            /* Close ConsumedRecvCtx data stream */
-                            Object readCtx = this.ssl.getIOReadCtx();
-                            if (readCtx != null &&
-                                readCtx instanceof ConsumedRecvCtx) {
-                                ConsumedRecvCtx rctx = (ConsumedRecvCtx)readCtx;
-                                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                                    () -> "calling ConsumedRecvCtx." +
-                                    "closeDataStreams()");
-                                rctx.closeDataStreams();
-                            }
-
-                            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                                () -> "thread exiting handshakeLock " +
-                                "(shutdown)");
-
-                        } /* handshakeLock */
-
-                        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                            () -> "thread exiting ioLock (shutdown)");
-
-                    } /* ioLock */
-                }
-
-                /* Release In/OutputStream objects on all teardown paths, not
-                 * only when the handshake finished, so close() frees a socket
-                 * whose handshake failed with streams still open instead of
-                 * deferring to finalize(). */
-                if (this.inStream != null) {
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "close(), closing InputStream");
-                    this.inStream.close(false);
-                    this.inStream = null;
-                }
-                if (this.outStream != null) {
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "close(), closing OutputStream");
-                    this.outStream.close(false);
-                    this.outStream = null;
-                }
-
-                /* Free this.ssl here instead of above for use cases
-                 * where a SSLSocket is created then closed()'d before
-                 * connected or handshake is done. freeSSL() will
-                 * release interruptFds[] pipe() and free up descriptor. */
-                synchronized (ioLock) {
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "thread got ioLock (freeSSL)");
-
-                    /* setFd() made the socket non-blocking. Restore blocking
-                     * mode before the socket is closed, here or later by the
-                     * application, so a Windows close with SO_LINGER does
-                     * not fail and leave the socket open. Skip this once the
-                     * transport is closed, since its descriptor value may
-                     * already belong to another socket. */
-                    if ((this.ssl != null) && !this.connectionClosed &&
-                        !((this.socket != null) ? this.socket.isClosed() :
-                            super.isClosed())) {
-                        try {
-                            this.ssl.restoreFdBlocking();
-                        } catch (IllegalStateException e) {
-                            /* session already freed, nothing to restore */
-                        }
-                    }
-
-                    /* Free the native WOLFSSL session now to release memory
-                     * and the interruptFds[] pipe earlier than finalize(),
-                     * or defer to the last exiting I/O operation if a thread
-                     * could still be using it. */
-                    try {
-                        freeSSLIfInactive();
-                    } catch (IllegalStateException | WolfSSLJNIException |
-                             WolfSSLException e) {
-                        /* Report below, after the rest of close() has run,
-                         * so a failed free still leaves this socket closed
-                         * and its transport released. */
-                        freeException = e;
-                    }
-
-                    /* Mark closed on every teardown path, before clearing
-                     * EngineHelper, so a later startHandshake() won't NPE.
-                     * Wake any read()/write() waiting on the handshake. */
-                    synchronized (handshakeLock) {
-                        this.connectionClosed = true;
-                        handshakeLock.notifyAll();
-                    }
-
-                    /* Reset internal WolfSSLEngineHelper to null */
-                    if (this.EngineHelper != null) {
-                        this.EngineHelper.clearObjectState();
-                        this.EngineHelper = null;
-                    }
-
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "thread exiting ioLock (shutdown)");
-                } /* ioLock */
-            }
-
-            if (this.autoClose) {
-                if (this.socket != null) {
-                    this.socket.close();
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "socket (external) closed: " + this.socket);
-                } else {
-                    super.close();
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "socket (super) closed: " + super.toString());
-                }
+        try {
+            if (wait) {
+                locked = lockForClose(closeLock, false);
             } else {
-                if (this.socket != null) {
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "socket (external) not closed, autoClose " +
-                        "set to false");
-                } else {
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "socket (super) not closed, autoClose " +
-                        "set to false");
+                locked = closeLock.tryLock();
+            }
+
+            if (!locked) {
+                return;
+            }
+
+            synchronized (stateLock) {
+                if (closeRequested || connectionClosed) {
+                    return;
+                }
+
+                enterIOOperation();
+                closeRequested = true;
+                session = this.ssl;
+                io = this.bufferedIO;
+            }
+
+            try {
+                if (session == null) {
+                    return;
+                }
+                if (!JAVA_IO) {
+                    session.interruptBlockedIO();
+                }
+
+                if (io != null && !this.autoClose) {
+                    /* Let read() restore SO_TIMEOUT on a retained Socket. */
+                    if (this.socket.getClass() == Socket.class &&
+                        lockForClose(io.recvLock, true)) {
+                        io.recvLock.unlock();
+                    }
+
+                    /* Wait for write() even if we skip close_notify. */
+                    if (lockForClose(io.sendLock, false)) {
+                        io.sendLock.unlock();
+                    }
+                }
+
+                if (!abort && !abortRequested && !isClosed()) {
+                    shutdown(session, io);
+                }
+            } finally {
+                finishClose(session);
+            }
+        } finally {
+            if (locked) {
+                closeLock.unlock();
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /* Stop polling before restoring blocking mode or closing the socket.
+     * Mark the SSLSocket closed even if the underlying close() fails. */
+    private void finishClose(WolfSSLSession session) throws IOException {
+
+        try {
+            try {
+                if (session != null && JAVA_POLL) {
+                    session.stopPolling();
+                }
+            } finally {
+                if (session != null && !isClosed()) {
+                    /* Wait for native I/O to finish before changing the fd. */
+                    synchronized (ioLock) {
+                        session.restoreFdBlocking();
+                    }
+                }
+            }
+        } finally {
+            try {
+                /* JDK 8 Socket.close() calls isClosed(). Set connectionClosed
+                 * only after closing the underlying Socket. */
+                if (this.autoClose) {
+                    if (this.socket != null) {
+                        this.socket.close();
+                    } else {
+                        super.close();
+                    }
+                }
+            } finally {
+                synchronized (stateLock) {
+                    closeLocked();
+                }
+            }
+        }
+    }
+
+    /* Clear the socket state under stateLock. If I/O is still active,
+     * the last operation frees the native session when it exits. */
+    private void closeLocked() throws IOException {
+
+        /* Mark the socket closed before freeSSLIfInactive() clears
+         * closeRequested. */
+        this.connectionClosed = true;
+        activeOperations.decrementAndGet();
+        this.inStream = null;
+        this.outStream = null;
+
+        synchronized (ioLock) {
+            try {
+                if (this.ssl != null) {
+                    if (EngineHelper != null && this.handshakeComplete) {
+                        EngineHelper.unsetVerifyCallback();
+                    }
+                    freeSSLIfInactive();
+                }
+            } catch (IllegalStateException | WolfSSLJNIException |
+                     WolfSSLException e) {
+                throw new IOException(e);
+            } finally {
+                if (EngineHelper != null) {
+                    EngineHelper.clearObjectState();
+                    EngineHelper = null;
+                }
+            }
+        }
+    }
+
+    /* Shut down TLS before finishClose() releases the transport. After a
+     * successful handshake, save the client session for resumption and try to
+     * send close_notify.
+     *
+     * Wait for Java I/O outside synchronized blocks. With a selector, retry
+     * WANT_WRITE only when SO_LINGER is positive and time remains.
+     *
+     * When io is non-null, flush queued alerts to the Java stream unless
+     * SO_LINGER is zero. With autoClose=false, the last I/O operation may send
+     * the alert after close() returns.
+     */
+    private void shutdown(WolfSSLSession session, BufferedIO io) {
+
+        int linger;
+
+        if (!this.handshakeComplete && io == null) {
+            return;
+        }
+
+        if (io != null && io.failure != null) {
+            return;
+        }
+
+        try {
+            linger = getSoLinger();
+        } catch (SocketException e) {
+            linger = -1;
+            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                () -> "Treating SO_LINGER as disabled: " + e);
+        }
+
+        try {
+            if (this.handshakeComplete) {
+                if (io != null && this.autoClose && getUseClientMode()) {
+                    stageTicket(session, io);
+                }
+                synchronized (stateLock) {
+                    synchronized (ioLock) {
+                        if (getUseClientMode() && EngineHelper != null) {
+                            EngineHelper.saveSession();
+                        }
+                    }
+                }
+
+                /* shutdownSSL() treats 0 as no timeout. Pass -1 to skip
+                 * the wait when SO_LINGER is disabled or 0. */
+                int timeout = (linger > 0) ?
+                    (int)TimeUnit.SECONDS.toMillis(linger) : -1;
+                long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(linger);
+
+                while (true) {
+                    synchronized (ioLock) {
+                        int ret = session.shutdownSSL(timeout);
+                        if (!JAVA_POLL || io != null || linger <= 0 ||
+                            ret >= 0 || session.getError(ret) !=
+                                WolfSSL.SSL_ERROR_WANT_WRITE) {
+                            break;
+                        }
+                    }
+
+                    timeout = (int)TimeUnit.NANOSECONDS.toMillis(
+                        end - System.nanoTime());
+                    if (timeout <= 0) {
+                        break;
+                    }
+                    session.waitForIO(WolfSSL.SSL_ERROR_WANT_WRITE, timeout);
                 }
             }
 
-        } catch (IllegalStateException e) {
-            throw new IOException(e);
+            /* A failed handshake may also have queued a fatal alert. */
+            if (io != null && linger != 0) {
+                if (this.autoClose) {
+                    flushAlert(io, linger);
+                } else {
+                    io.alertPending = true;
+                    flushRetainedAlert(io);
+                }
+            }
+        } catch (IOException e) {
+            /* A failed alert must not prevent transport cleanup. */
+        }
+    }
+
+    /* If close() timed out, send the alert once the last read() or write() has
+     * finished and SO_TIMEOUT has been restored. */
+    private void flushRetainedAlert(BufferedIO io) {
+
+        if (io.recvLock.isLocked() ||
+            io.sendLock.isHeldByCurrentThread() ||
+            !io.sendLock.tryLock()) {
+            return;
         }
 
-        if (freeException != null) {
-            throw new IOException(freeException);
+        boolean interrupted = Thread.interrupted();
+        try {
+            if (io.alertPending) {
+                io.alertPending = false;
+                flushOutput(io, true);
+            }
+        } catch (IOException | RuntimeException e) {
+            /* Keep the original I/O result. */
+        } finally {
+            io.sendLock.unlock();
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /**
+     * Buffer one TLS 1.3 record so wolfSSL can process a session ticket when
+     * saveSession() runs during close(). The ticket may have arrived after
+     * the client's last read().
+     *
+     * Use available() and the record length to avoid waiting for more data.
+     * Only do this on a plain Socket we own since we cannot put the header
+     * back on the InputStream if the rest of the record has not arrived.
+     *
+     * @param session client session to check for an existing TLS 1.3 ticket
+     * @param io socket buffers used to read the header and hold the record
+     *           for wolfSSL's next receive callback
+     */
+    private void stageTicket(WolfSSLSession session, BufferedIO io) {
+
+        InputStream in;
+        ByteBuffer record;
+        byte[] header;
+        int available, bytesRead, length, size;
+
+        /* Only trust available() on a plain JDK socket. */
+        if (io.start < 0) {
+            return;
+        }
+        if (!io.recvLock.tryLock()) {
+            return;
+        }
+
+        try {
+            if (this.socket == null) {
+                in = super.getInputStream();
+            } else {
+                in = this.socket.getInputStream();
+            }
+
+            available = in.available();
+            header = io.header.array();
+            if (available < header.length) {
+                return;
+            }
+            if (!EngineHelper.getSession().isValid()) {
+                return;
+            }
+            if (WolfSSLUtil.sessionCacheDisabled()) {
+                return;
+            }
+
+            synchronized (ioLock) {
+                if (io.input != null || io.recvError != 0 ||
+                    io.consumed != null) {
+                    return;
+                }
+                if (session.hasSessionTicket()) {
+                    return;
+                }
+                if (session.getShutdown() != 0) {
+                    return;
+                }
+                if (!"TLSv1.3".equals(session.getVersion())) {
+                    return;
+                }
+            }
+
+            io.header.clear();
+            bytesRead = in.read(header);
+            if (bytesRead != header.length) {
+                return;
+            }
+
+            length = Short.toUnsignedInt(io.header.getShort(
+                WolfSSL.TLS_RECORD_LEN_HI_OFF));
+            size = header.length + length;
+            if (size > available || size > BufferedIO.MAX_CACHED_SIZE) {
+                return;
+            }
+
+            record = io.acquire(size);
+            record.put(header);
+            bytesRead = in.read(record.array(), header.length, length);
+            record.position(0);
+            record.limit(header.length + Math.max(0, bytesRead));
+
+            synchronized (ioLock) {
+                io.input = record;
+            }
+        } catch (IOException | WolfSSLJNIException e) {
+            /* A missing ticket must not prevent shutdown. */
+        } finally {
+            io.recvLock.unlock();
+        }
+    }
+
+    /* Flush queued TLS records during close() on the Java stream path with
+     * autoClose=true. Native wolfSSL generates the alert and passes it to
+     * BufferedIO.sendCallback(), which queues the bytes for Java to write
+     * outside JNI.
+     *
+     * Only JDKs with virtual threads use this path. For a plain Socket, the
+     * caller (virtual or platform thread) writes the records. A shared timer
+     * calls shutdownOutput() if the write stalls. If the timer is not running,
+     * a platform worker can flush the records instead.
+     *
+     * A custom OutputStream can pin a virtual thread's carrier. Run these
+     * writes on a bounded pool of platform threads, separate from the timer. */
+    private static final class AlertFlushTask extends FutureTask<Void> {
+
+        private static final int IDLE_SECONDS = 10;
+        private static final int MAX_WORKERS = 8;
+
+        /* If no worker is free to flush the alert, the pool sets this flag
+         * on the calling thread. flushAlert() can then wait for a worker or
+         * the timer without allocating an exception. */
+        private boolean busy;
+
+        private static final ScheduledThreadPoolExecutor timer =
+            new ScheduledThreadPoolExecutor(1, task ->
+                newWorker(task, "wolfJSSE alert timer"));
+
+        /* Hand writes directly to workers without queuing them past close. */
+        private static final ThreadPoolExecutor pool = new ThreadPoolExecutor(
+            0, MAX_WORKERS, IDLE_SECONDS, TimeUnit.SECONDS,
+            new SynchronousQueue<>(), task -> {
+                Thread thread = newWorker(task, "wolfJSSE alert sender");
+                if (thread == null) {
+                    /* Do not wait for a worker that cannot be created. */
+                    throw new RejectedExecutionException();
+                }
+                return thread;
+            },
+            (task, executor) -> ((AlertFlushTask)task).busy = true);
+
+        static {
+            timer.setRemoveOnCancelPolicy(true);
+            timer.setKeepAliveTime(IDLE_SECONDS, TimeUnit.SECONDS);
+            timer.allowCoreThreadTimeOut(true);
+        }
+
+        AlertFlushTask(WolfSSLSocket socket, BufferedIO io) {
+            super(() -> {
+                socket.flushOutput(io, true);
+                return null;
+            });
+        }
+
+        /* Create an unstarted daemon platform thread for the alert timer or
+         * sender. Pass false so the worker does not inherit the caller's
+         * thread locals. Return null if creation fails. */
+        private static Thread newWorker(Runnable task, String name) {
+
+            try {
+                Thread thread = Thread.class.getConstructor(ThreadGroup.class,
+                    Runnable.class, String.class, long.class, boolean.class)
+                    .newInstance(null, task, name, 0L, false);
+                thread.setDaemon(true);
+                return thread;
+            } catch (ReflectiveOperationException | SecurityException e) {
+                return null;
+            }
+        }
+    }
+
+    /* Unblock a plain socket write when the alert deadline expires. */
+    private void stopAlertWrite() {
+        try {
+            if (this.socket == null) {
+                super.shutdownOutput();
+            } else {
+                this.socket.shutdownOutput();
+            }
+        } catch (IOException e) {
+            /* The caller may already have closed the socket. */
+        }
+    }
+
+    /**
+     * Flush the final TLS alert before closing a Socket we own. One deadline
+     * covers the current write, any queued application records, and the alert.
+     *
+     * @param io socket buffers and write lock used to flush queued TLS records
+     * @param linger SO_LINGER in seconds. When disabled (-1), the timeout
+     *               is {@value #DEFAULT_ALERT_WAIT_MS} ms. The caller skips
+     *               this method when SO_LINGER is zero.
+     *
+     * @throws IOException if writing directly to the Socket fails
+     */
+    private void flushAlert(BufferedIO io, int linger) throws IOException {
+
+        long timeout, end, remaining;
+        Future<?> stop = null;
+        Future<?> pending = null;
+
+        synchronized (ioLock) {
+            /* A callback closing its own write cannot wait for a worker. */
+            if (io.output.isEmpty() || io.sendLock.isHeldByCurrentThread()) {
+                return;
+            }
+        }
+
+        if (linger > 0) {
+            timeout = TimeUnit.SECONDS.toNanos(linger);
+        } else {
+            timeout = TimeUnit.MILLISECONDS.toNanos(DEFAULT_ALERT_WAIT_MS);
+        }
+        end = System.nanoTime() + timeout;
+
+        try {
+            if (!io.sendLock.tryLock(timeout, TimeUnit.NANOSECONDS)) {
+                return;
+            }
+            io.sendLock.unlock();
+
+            remaining = end - System.nanoTime();
+            if (remaining <= 0) {
+                return;
+            }
+
+            /* Write directly to a plain Socket. The timer calls
+             * shutdownOutput() if the write blocks too long. */
+            if (this.socket == null || this.socket.getClass() == Socket.class) {
+                stop = AlertFlushTask.timer.schedule(
+                    this::stopAlertWrite, remaining, TimeUnit.NANOSECONDS);
+                if (AlertFlushTask.timer.getPoolSize() != 0) {
+                    flushOutput(io, true);
+                    return;
+                }
+            }
+
+            /* Use a worker for custom streams or while the timer starts. */
+            AlertFlushTask task = new AlertFlushTask(this, io);
+            AlertFlushTask.pool.execute(task);
+            pending = task;
+
+            boolean waitForTimer = task.busy && stop != null;
+            if (waitForTimer) {
+                /* Once this task runs, the timer can stop a plain write. */
+                pending = AlertFlushTask.timer.submit(() -> { });
+            } else if (task.busy) {
+                /* Custom streams must wait for a free worker. */
+                remaining = end - System.nanoTime();
+                if (!AlertFlushTask.pool.getQueue().offer(task, remaining,
+                    TimeUnit.NANOSECONDS)) {
+                    return;
+                }
+            }
+
+            pending.get(end - System.nanoTime(), TimeUnit.NANOSECONDS);
+            if (waitForTimer && end - System.nanoTime() > 0) {
+                flushOutput(io, true);
+            }
+
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (RejectedExecutionException | ExecutionException |
+                 TimeoutException e) {
+            /* Alert delivery is best effort. */
+        } finally {
+            if (pending != null) {
+                pending.cancel(true);
+            }
+            if (stop != null) {
+                stop.cancel(false);
+            }
         }
     }
 
@@ -2506,10 +3001,8 @@ public class WolfSSLSocket extends SSLSocket {
      * @throws IOException upon error connecting Socket
      */
     @Override
-    public synchronized void connect(SocketAddress endpoint, int timeout)
+    public void connect(SocketAddress endpoint, int timeout)
         throws IOException {
-
-        final InetSocketAddress address;
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "entered connect(SocketAddress endpoint, int timeout / " +
@@ -2520,30 +3013,55 @@ public class WolfSSLSocket extends SSLSocket {
                 "endpoint is not of type InetSocketAddress");
         }
 
+        /* Socket's constructor can call connect() before initSSL(). */
+        if (stateLock == null) {
+            super.connect(endpoint, timeout);
+            return;
+        }
+
+        /* Wait for connect() to finish before starting the handshake. */
+        if (handshakeLock != null) {
+            handshakeLock.lock();
+            try {
+                connectTransport(endpoint, timeout);
+            } finally {
+                handshakeLock.unlock();
+            }
+        } else {
+            synchronized (stateLock) {
+                connectTransport(endpoint, timeout);
+            }
+        }
+    }
+
+    /* Connect the underlying Socket, save the peer's host, port, and address,
+     * and load local credentials before the TLS handshake starts.
+     *
+     * Recheck the socket state after connect() returns. A concurrent close()
+     * may have cleared EngineHelper while connect() was blocked. */
+    private void connectTransport(SocketAddress endpoint, int timeout)
+        throws IOException {
+
+        if (closeRequested || connectionClosed) {
+            throw new SocketException("Socket is closed");
+        }
+
         if (this.socket != null) {
             this.socket.connect(endpoint, timeout);
         } else {
             super.connect(endpoint, timeout);
         }
 
-        address = (InetSocketAddress)endpoint;
-        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-            () -> "Underlying Java Socket connected to peer: " + address);
+        synchronized (stateLock) {
+            if (closeRequested || connectionClosed) {
+                throw new SocketException("Socket is closed");
+            }
 
-        /* Register host/port for session resumption, SNI, and endpoint
-           identification in the case where createSocket() was called
-           without host/port, but SSLSocket.connect() was explicitly called
-           with a SocketAddress. Use InetSocketAddress.getHostString() to
-           preserve original hostname without a reverse DNS lookup. */
-        if (EngineHelper != null) {
+            /* Preserve the original hostname for SNI and verification. */
+            InetSocketAddress address = (InetSocketAddress)endpoint;
             EngineHelper.setHostAndPort(address.getHostString(),
                 address.getPort());
             EngineHelper.setPeerAddress(address.getAddress());
-        }
-
-        /* if user is calling after WolfSSLSession creation, register
-           socket fd with native wolfSSL */
-        if (ssl != null) {
             checkAndInitSSLSocket();
         }
     }
@@ -2564,6 +3082,467 @@ public class WolfSSLSocket extends SSLSocket {
             this.params = null;
         }
         super.finalize();
+    }
+
+    /* Buffer TLS records for one Socket on the Java stream path.
+     *
+     * On JDKs with virtual threads, configureIO() uses these callbacks for
+     * caller-supplied Sockets with autoClose=true, custom pre-read streams,
+     * and any Socket that cannot use a Java selector. The selector and
+     * native I/O paths leave bufferedIO null.
+     *
+     * receiveCallback() supplies buffered input or returns WANT_READ.
+     * sendCallback() queues output from wolfSSL. After JNI returns,
+     * fillInput() and flushOutput() read and write the streams so a virtual
+     * thread can wait for I/O without pinning its carrier in JNI. */
+    private static final class BufferedIO
+        implements WolfSSLByteBufferIORecvCallback,
+                   WolfSSLByteBufferIOSendCallback {
+
+        /* Allow 1 KiB for record overhead. Larger writes bypass the cache. */
+        private static final int MAX_CACHED_SIZE =
+            WolfSSL.MAX_RECORD_SIZE + 1024;
+
+        /* Check only a few entries in the shared cache per callback. */
+        private static final int CACHE_SLOTS = 32;
+        private static final int PROBES = 4;
+        private static final AtomicReferenceArray<ByteBuffer> cache =
+            new AtomicReferenceArray<>(CACHE_SLOTS);
+
+        private final int start;
+        private final ArrayDeque<ByteBuffer> output = new ArrayDeque<>(2);
+        private final ReentrantLock sendLock = new ReentrantLock();
+        private final ReentrantLock recvLock = new ReentrantLock();
+
+        /* A reader parked between TLS records needs only the header. */
+        private final ByteBuffer header =
+            ByteBuffer.allocate(WolfSSL.TLS_RECORD_HEADER_LEN);
+        private ByteBuffer input;
+        private int requested;
+        private int recvError;
+        private volatile boolean alertPending;
+        private ConsumedRecvCtx consumed;
+
+        private volatile Throwable failure;
+
+        BufferedIO(boolean reuse) {
+            if (reuse) {
+                /* Spread sockets across the cache to reduce contention. */
+                int hash = System.identityHashCode(this);
+                this.start = Math.floorMod(hash, cache.length());
+            } else {
+                /* Custom streams may keep the byte array passed to write(). */
+                this.start = -1;
+            }
+        }
+
+        /* Check a few slots for a large enough record buffer before
+         * allocating one for this request. */
+        private ByteBuffer acquire(int size) {
+
+            if (start >= 0 && size <= MAX_CACHED_SIZE) {
+                for (int i = 0; i < PROBES; i++) {
+                    int slot = (start + i) % cache.length();
+                    ByteBuffer buf = cache.get(slot);
+
+                    if (buf != null && buf.capacity() >= size &&
+                        cache.compareAndSet(slot, buf, null)) {
+                        return buf;
+                    }
+                }
+            }
+
+            return ByteBuffer.allocate(size);
+        }
+
+        /* Clear used bytes before caching a record buffer. Prefer larger
+         * buffers since they can also satisfy smaller requests. */
+        private void release(ByteBuffer buf) {
+
+            if (buf == header || start < 0 ||
+                buf.capacity() > MAX_CACHED_SIZE) {
+                return;
+            }
+
+            Arrays.fill(buf.array(), 0, buf.limit(), (byte)0);
+            buf.clear();
+
+            for (int i = 0; i < PROBES; i++) {
+                int slot = (start + i) % cache.length();
+                ByteBuffer cached = cache.get(slot);
+
+                if ((cached == null || cached.capacity() < buf.capacity()) &&
+                    cache.compareAndSet(slot, cached, buf)) {
+                    break;
+                }
+            }
+        }
+
+        /* Report the original write failure to other readers and writers. */
+        private void checkOutput() throws IOException {
+            if (failure != null) {
+                throw new IOException("TLS output failed", failure);
+            }
+        }
+
+        /* Pass buffered bytes, EOF or a peer reset to wolfSSL. Return
+         * WANT_READ when fillInput() needs to read more outside JNI. */
+        @Override
+        public int receiveCallback(WolfSSLSession ssl, ByteBuffer buf, int sz,
+            Object ctx) {
+
+            if (this.recvError != 0) {
+                return this.recvError;
+            }
+            if (this.input == null) {
+                /* Save the size for fillInput(). The native buffer is
+                 * valid only until this callback returns. */
+                this.requested = Math.min(sz, MAX_CACHED_SIZE);
+                return WolfSSL.WOLFSSL_CBIO_ERR_WANT_READ;
+            }
+
+            int len = Math.min(sz, this.input.remaining());
+            buf.put(this.input.array(), this.input.position(), len);
+            this.input.position(this.input.position() + len);
+            if (!this.input.hasRemaining()) {
+                release(this.input);
+                this.input = null;
+            }
+
+            return len;
+        }
+
+        /* Copy the record for flushOutput() before the native buffer
+         * expires on return from this callback. */
+        @Override
+        public int sendCallback(WolfSSLSession ssl, ByteBuffer buf, int sz,
+            Object ctx) {
+
+            ByteBuffer record = acquire(sz);
+            record.put(buf);
+            record.flip();
+            this.output.add(record);
+
+            return sz;
+        }
+    }
+
+    /* Report EOF and peer resets to wolfSSL the same way for buffered I/O
+     * and ConsumedRecvCallback. Let the caller handle other I/O errors. */
+    private static int readSocketStream(InputStream in, byte[] buf, int len)
+        throws IOException {
+
+        try {
+            int ret = in.read(buf, 0, len);
+            if (ret == -1) {
+                WolfSSLDebug.log(WolfSSLSocket.class, WolfSSLDebug.INFO,
+                    () -> "end of stream on Socket InputStream");
+                return WolfSSL.WOLFSSL_CBIO_ERR_CONN_CLOSE;
+            }
+            return ret;
+
+        } catch (SocketException e) {
+            String msg = e.getMessage();
+            /* The JDK rethrows a peer reset on every subsequent read. */
+            if (msg == null || !msg.contains("Connection reset")) {
+                throw e;
+            }
+            WolfSSLDebug.log(WolfSSLSocket.class, WolfSSLDebug.INFO,
+                () -> "peer reset on Socket InputStream");
+            return WolfSSL.WOLFSSL_CBIO_ERR_CONN_RST;
+        }
+    }
+
+    /* Read in timed intervals when autoClose is false so SSLSocket.close()
+     * can stop the read without closing the caller's Socket. */
+    private int readWithCloseChecks(InputStream in, byte[] buf, int len)
+        throws IOException {
+
+        int timeout, slice;
+
+        synchronized (timeoutLock) {
+            if (closeRequested || connectionClosed) {
+                throw new SocketException("Socket is closed");
+            }
+
+            timeout = this.socket.getSoTimeout();
+            slice = (timeout == 0) ? READ_SLICE_MS :
+                Math.min(timeout, READ_SLICE_MS);
+            this.socket.setSoTimeout(slice);
+            this.savedTimeout = timeout;
+        }
+
+        try {
+            long end = System.nanoTime() +
+                TimeUnit.MILLISECONDS.toNanos(timeout);
+
+            while (!closeRequested && !connectionClosed) {
+                try {
+                    return readSocketStream(in, buf, len);
+                } catch (SocketTimeoutException e) {
+                    /* Increase the interval on idle sockets to reduce
+                     * exceptions without exceeding SO_TIMEOUT. */
+                    int next = Math.min(2 * slice, MAX_READ_SLICE_MS);
+                    if (timeout != 0) {
+                        long remaining = TimeUnit.NANOSECONDS.toMillis(
+                            end - System.nanoTime());
+                        if (remaining <= 0) {
+                            throw e;
+                        }
+                        next = (int)Math.min(remaining, next);
+                    }
+                    if (next != slice) {
+                        this.socket.setSoTimeout(next);
+                        slice = next;
+                    }
+                }
+            }
+            throw new SocketException("Socket is closed");
+        } finally {
+            synchronized (timeoutLock) {
+                int restore = this.savedTimeout;
+                this.savedTimeout = -1;
+                if (!this.socket.isClosed()) {
+                    this.socket.setSoTimeout(restore);
+                }
+            }
+        }
+    }
+
+    /* Read the bytes requested by receiveCallback() without holding
+     * ioLock so a writer can make progress while the read blocks. */
+    private void fillInput(BufferedIO io) throws IOException {
+
+        io.recvLock.lock();
+        try {
+            int requested;
+
+            synchronized (ioLock) {
+                if (closeRequested || connectionClosed) {
+                    throw new SocketException("Socket is closed");
+                }
+                if (io.input != null || io.recvError != 0 ||
+                    io.requested == 0) {
+                    return;
+                }
+                requested = io.requested;
+                io.requested = 0;
+            }
+
+            ByteBuffer buf = (requested <= io.header.capacity()) ?
+                io.header : io.acquire(requested);
+            buf.clear();
+            buf.limit(requested);
+
+            /* Read the bytes passed to createSocket() first. */
+            int ret = -1;
+            if (io.consumed != null) {
+                ret = io.consumed.getConsumedDataStream().read(buf.array(),
+                    0, requested);
+                if (ret < 0) {
+                    io.consumed.closeDataStreams();
+                    io.consumed = null;
+                }
+            }
+
+            if (ret < 0) {
+                InputStream in = (this.socket == null) ?
+                    super.getInputStream() : this.socket.getInputStream();
+                if (closeRequested || connectionClosed) {
+                    throw new SocketException("Socket is closed");
+                }
+
+                ret = (!this.autoClose &&
+                    this.socket.getClass() == Socket.class) ?
+                    readWithCloseChecks(in, buf.array(), requested) :
+                    readSocketStream(in, buf.array(), requested);
+            }
+
+            synchronized (ioLock) {
+                if (ret > 0) {
+                    buf.limit(ret);
+                    io.input = buf;
+                } else {
+                    io.recvError = ret;
+                    io.release(buf);
+                }
+            }
+        } finally {
+            io.recvLock.unlock();
+        }
+    }
+
+    /* Write queued TLS records in order outside ioLock. During close,
+     * allow the final alert to reach a retained socket. */
+    private void flushOutput(BufferedIO io, boolean closing)
+        throws IOException {
+
+        io.sendLock.lock();
+        try {
+            while (true) {
+                ByteBuffer buf;
+
+                synchronized (ioLock) {
+                    if (closing ? (this.autoClose && connectionClosed) :
+                        (closeRequested || connectionClosed)) {
+                        throw new SocketException("Socket is closed");
+                    }
+                    io.checkOutput();
+                    buf = io.output.poll();
+                }
+                if (buf == null) {
+                    return;
+                }
+
+                try {
+                    OutputStream out = (this.socket == null) ?
+                        super.getOutputStream() : this.socket.getOutputStream();
+
+                    if (buf.limit() == buf.capacity()) {
+                        /* Preserve bulk write overrides on custom streams. */
+                        out.write(buf.array());
+                    } else {
+                        out.write(buf.array(), 0, buf.limit());
+                    }
+
+                    /* A wrapped stream may buffer even the ClientHello. */
+                    if (this.socket != null &&
+                        this.socket.getClass() != Socket.class) {
+                        out.flush();
+                    }
+
+                } catch (IOException | RuntimeException | Error e) {
+                    /* A partial TLS record cannot be retried safely. */
+                    synchronized (ioLock) {
+                        io.failure = e;
+                        io.output.clear();
+                    }
+                    throw e;
+                } finally {
+                    io.release(buf);
+                }
+            }
+        } finally {
+            io.sendLock.unlock();
+        }
+    }
+
+    /* Wait for socket readiness or handle stream I/O outside JNI.
+     * Flush queued output when requested, even on success. Return true
+     * if the caller needs to retry the same TLS operation. */
+    private boolean retryIO(int err, boolean flush, BufferedIO io)
+        throws IOException {
+
+        if (abortRequested) {
+            throw new SocketException("Socket is closed");
+        }
+
+        boolean retry = (err == WolfSSL.SSL_ERROR_WANT_READ) ||
+            (err == WolfSSL.SSL_ERROR_WANT_WRITE);
+
+        if (JAVA_IO && io == null && retry) {
+            WolfSSLSession session = this.ssl;
+            if (session == null || closeRequested || connectionClosed) {
+                throw new SocketException("Socket is closed");
+            }
+
+            int timeout = getSoTimeout();
+            if (this.autoClose) {
+                session.waitForIO(err, timeout);
+            } else {
+                /* Let close() release the duplicate fd while we wait.
+                 * Check for close() again before the next native call. */
+                exitIOOperation();
+                try {
+                    session.waitForIO(err, timeout);
+                } finally {
+                    enterIOOperation();
+                }
+            }
+        } else if (io != null) {
+            try {
+                if (flush) {
+                    flushOutput(io, false);
+                }
+                if (err == WolfSSL.SSL_ERROR_WANT_READ) {
+                    fillInput(io);
+                }
+            } catch (IOException e) {
+                if (io.failure == null &&
+                    (closeRequested || connectionClosed)) {
+                    throw new SocketException("Socket is closed");
+                }
+                throw e;
+            } finally {
+                if (io.alertPending) {
+                    flushRetainedAlert(io);
+                }
+            }
+        }
+
+        return retry;
+    }
+
+    /* Hold ioLock across each native call and getError(). Release it
+     * before waiting so read() and write() can make progress together. */
+    private int transfer(byte[] b, int off, int len, boolean write)
+        throws IOException {
+
+        BufferedIO io = this.bufferedIO;
+        int remaining = len;
+
+        do {
+            int ret, err;
+            boolean flush;
+
+            synchronized (ioLock) {
+                checkOpen("Socket is closed");
+
+                /* Only wait for the writer if read() queued output. */
+                int queued = 0;
+                if (io != null) {
+                    io.checkOutput();
+                    queued = io.output.size();
+                }
+
+                WolfSSLSession session = this.ssl;
+                ret = write ? session.write(b, off,
+                    Math.min(remaining, WolfSSL.MAX_RECORD_SIZE), 0) :
+                    session.read(b, off, len, 0);
+                err = session.getError(ret);
+                flush = io != null && io.output.size() != queued;
+            }
+
+            try {
+                if (retryIO(err, flush, io)) {
+                    continue;
+                }
+            } catch (IOException | RuntimeException | Error e) {
+                /* read() can also request close() or send a partial record. */
+                if (write || abortRequested ||
+                    (io != null && io.failure != null) ||
+                    (e instanceof SocketException &&
+                     Thread.currentThread().isInterrupted() &&
+                     WolfSSLSession.isVirtualThread())) {
+                    closeQuietly(true, e);
+                }
+                throw e;
+            }
+
+            if (!write) {
+                this.readError = err;
+                return ret;
+            }
+
+            this.writeError = err;
+            if (ret <= 0) {
+                return ret;
+            }
+            off += ret;
+            remaining -= ret;
+        } while (remaining > 0);
+
+        return len;
     }
 
     /**
@@ -2728,11 +3707,13 @@ public class WolfSSLSocket extends SSLSocket {
      */
     static class ConsumedRecvCtx {
         private Socket s = null;
+        private final boolean inMemory;
         private DataInputStream consumed = null;
         private DataInputStream sockStream = null;
 
         public ConsumedRecvCtx(Socket s, InputStream in) {
             this.s = s;
+            this.inMemory = in.getClass() == ByteArrayInputStream.class;
             this.consumed = new DataInputStream(in);
         }
 
@@ -2759,9 +3740,11 @@ public class WolfSSLSocket extends SSLSocket {
             throws IOException {
             if (consumed != null) {
                 consumed.close();
+                consumed = null;
             }
             if (sockStream != null) {
                 sockStream.close();
+                sockStream = null;
             }
         }
     }
@@ -2775,6 +3758,7 @@ public class WolfSSLSocket extends SSLSocket {
      */
     static class ConsumedRecvCallback implements WolfSSLIORecvCallback {
 
+        @Override
         public int receiveCallback(WolfSSLSession ssl, byte[] buf,
             int sz, Object ctx) {
 
@@ -2782,37 +3766,25 @@ public class WolfSSLSocket extends SSLSocket {
 
             try {
                 ConsumedRecvCtx context = (ConsumedRecvCtx)ctx;
-                DataInputStream current = context.getSocketDataStream();
                 DataInputStream consumed = context.getConsumedDataStream();
 
-                /* try to read from consumed stream first */
-                if (consumed != null && consumed.available() > 0) {
-                    ret = consumed.read(buf, 0, sz);
-                    /* if we are at EOF, return 0 */
-                    if (ret == -1) {
-                        ret = 0;
+                int available = (consumed == null) ? 0 : consumed.available();
+                if (available > 0) {
+                    ret = consumed.read(buf, 0, Math.min(sz, available));
+                    if (ret < 0) {
+                        return 0;
                     }
+                } else if (JAVA_IO) {
+                    /* Only a plain ByteArrayInputStream reaches JNI here. */
+                    context.closeDataStreams();
+                    return WolfSSL.WOLFSSL_CBIO_ERR_WANT_READ;
+                } else {
+                    DataInputStream current = context.getSocketDataStream();
 
-                } else if (current != null) {
-                    /* read directly from Socket, may throw SocketException
-                     * if underlying socket is non-blocking and returns
-                     * WANT_READ. */
                     try {
-                        ret = current.read(buf, 0, sz);
-                        if (ret == -1) {
-                            /* no data available, end of stream reached */
-                            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                                () -> "end of stream on Socket InputStream");
-                            return WolfSSL.WOLFSSL_CBIO_ERR_CONN_CLOSE;
-                        }
+                        ret = readSocketStream(current, buf, sz);
                     } catch (SocketException se) {
-                        String msg = se.getMessage();
-                        /* JDK rethrows a peer reset on every later read */
-                        if ((msg != null) && msg.contains("Connection reset")) {
-                            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                                () -> "peer reset on Socket InputStream");
-                            return WolfSSL.WOLFSSL_CBIO_ERR_CONN_RST;
-                        }
+                        /* A non-blocking Socket may need more data. */
                         return WolfSSL.WOLFSSL_CBIO_ERR_WANT_READ;
                     }
                 }
@@ -2829,84 +3801,22 @@ public class WolfSSLSocket extends SSLSocket {
 
     static class WolfSSLInputStream extends InputStream {
 
-        private WolfSSLSession ssl;
-        private WolfSSLSocket  socket;
-        private volatile boolean isClosed = true;
-
-        /* Atomic boolean to indicate if this InputStream has started to
-         * close. Protects against deadlock between two threads calling
-         * SSLSocket.close() and InputStream.close() simulatenously. */
-        private AtomicBoolean isClosing = new AtomicBoolean(false);
+        private final WolfSSLSession ssl;
+        private final WolfSSLSocket socket;
+        private final ReentrantLock lock = new ReentrantLock();
 
         public WolfSSLInputStream(WolfSSLSession ssl, WolfSSLSocket socket) {
             this.ssl = ssl;
-            this.socket = socket; /* parent socket */
-            this.isClosed = false;
-        }
-
-        /**
-         * Non standard method to check if this InputStream has been
-         * closed. This is used by WolfSSLSocket to check if the associated
-         * WolfSSLInputStream has been closed before calling freeSSL()
-         * internally.
-         *
-         * @return true if this InputStream has been closed, otherwise false
-         */
-        public boolean isClosed() {
-            return this.isClosed;
-        }
-
-        /**
-         * Close InputStream, but gives caller option to close underlying
-         * Socket or not.
-         *
-         * @param closeSocket close underlying WolfSSLSocket if set to true,
-         *        otherwise if false leave WolfSSLSocket open.
-         */
-        protected void close(boolean closeSocket) throws IOException {
-
-            if (isClosing.compareAndSet(false, true)) {
-
-                if (closeSocket) {
-                    if (this.socket == null || this.isClosed) {
-                        /* Reset "is closing" state to false and return */
-                        isClosing.set(false);
-                        return;
-                    }
-
-                    if (this.socket.isClosed()) {
-                        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                            () -> "socket (input) already closed");
-                    }
-                    else {
-                        this.socket.close();
-                        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                            () -> "socket (input) closed: " + this.socket);
-                    }
-                }
-
-                this.isClosed = true;
-
-                /* Reset "is closing" state to false, now closed */
-                isClosing.set(false);
-            }
-            else {
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "InputStream already in process of being closed");
-            }
-
-            return;
-        }
-
-        /**
-         * Close InputStream, also closes internal WolfSSLSocket.
-         */
-        public void close() throws IOException {
-            close(true);
+            this.socket = socket;
         }
 
         @Override
-        public synchronized int read() throws IOException {
+        public void close() throws IOException {
+            this.socket.close();
+        }
+
+        @Override
+        public int read() throws IOException {
 
             int ret;
             byte[] data = new byte[1];
@@ -2929,13 +3839,13 @@ public class WolfSSLSocket extends SSLSocket {
             return (data[0] & 0xFF);
         }
 
-        public synchronized int read(byte[] b)
-            throws NullPointerException, IOException {
-
+        @Override
+        public int read(byte[] b) throws NullPointerException, IOException {
             return this.read(b, 0, b.length);
         }
 
-        public synchronized int read(byte[] b, int off, int len)
+        @Override
+        public int read(byte[] b, int off, int len)
             throws NullPointerException, IndexOutOfBoundsException,
                    IOException {
 
@@ -2945,63 +3855,54 @@ public class WolfSSLSocket extends SSLSocket {
                 throw new NullPointerException("Input array is null");
             }
 
-            if (socket == null) {
+            if (socket.closeRequested || socket.connectionClosed) {
                 throw new SocketException("Socket is closed");
             }
+
+            if (off < 0 || len < 0 || len > (b.length - off)) {
+                throw new IndexOutOfBoundsException(
+                    "Array index out of bounds");
+            }
+            if (len == 0) {
+                return 0;
+            }
+
+            socket.ensureHandshake();
 
             /* Enter I/O op before state checks below, so close() either
              * defers ssl.freeSSL() until this read exits or the checks
              * below throw before the SSL session is used */
+            lock.lock();
             socket.enterIOOperation();
 
             try {
-                /* check if socket is closing */
-                if (isClosing.get()) {
-                    throw new SocketException(
-                        "InputStream in process of being closed");
-                }
-
                 /* check if socket is closed */
-                if (this.isClosed || socket.isClosed()) {
+                if (socket.closeRequested || socket.isClosed()) {
                     throw new SocketException("Socket is closed");
                 }
 
-                /* Wait for any in-progress handshake to finish, then drive
-                 * one here if needed. Keeps ssl.read() off a WOLFSSL* whose
-                 * handshake is still running under ioLock. The helper throws
-                 * if the connection has already been closed. */
-                try {
-                    if (socket.waitForHandshakeThenCheckStart()) {
-                        socket.startHandshake();
-                    }
-                } catch (SocketTimeoutException e) {
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "got socket timeout in read()");
-                    throw e;
-                }
-
-                if (b.length == 0 || len == 0) {
-                    return 0;
-                }
-
-                if (off < 0 || len < 0 || len > (b.length - off)) {
-                    throw new IndexOutOfBoundsException(
-                        "Array index out of bounds");
-                }
-
                 int err;
-                int timeout = socket.getSoTimeout();
+                int timeout = !JAVA_IO ? socket.getSoTimeout() : 0;
 
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "ssl.read() socket timeout = " + timeout);
+                if (WolfSSLDebug.DEBUG) {
+                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                        () -> "ssl.read() socket timeout = " + timeout);
+                }
 
                 try {
-                    ret = ssl.read(b, off, len, timeout);
-                    err = ssl.getError(ret);
+                    if (!JAVA_IO) {
+                        ret = ssl.read(b, off, len, timeout);
+                        err = ssl.getError(ret);
+                    } else {
+                        ret = socket.transfer(b, off, len, false);
+                        err = socket.readError;
+                    }
 
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "ssl.read(off: " + off + ", len: " + len +
-                        ") ret = " + ret + ", err = " + err);
+                    if (WolfSSLDebug.DEBUG) {
+                        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                            () -> "ssl.read(off: " + off + ", len: " + len +
+                            ") ret = " + ret + ", err = " + err);
+                    }
 
                     /* check for end of stream */
                     if ((err == WolfSSL.SSL_ERROR_ZERO_RETURN) ||
@@ -3060,6 +3961,7 @@ public class WolfSSLSocket extends SSLSocket {
                 }
             } finally {
                 /* Exit I/O operation */
+                lock.unlock();
                 socket.exitIOOperation();
             }
 
@@ -3070,82 +3972,21 @@ public class WolfSSLSocket extends SSLSocket {
 
     static class WolfSSLOutputStream extends OutputStream {
 
-        private WolfSSLSession ssl;
-        private WolfSSLSocket  socket;
-        private volatile boolean isClosed = true;
-
-        /* Atomic boolean to indicate if this InputStream has started to
-         * close. Protects against deadlock between two threads calling
-         * SSLSocket.close() and InputStream.close() simulatenously. */
-        private AtomicBoolean isClosing = new AtomicBoolean(false);
+        private final WolfSSLSession ssl;
+        private final WolfSSLSocket socket;
+        private final ReentrantLock lock = new ReentrantLock();
 
         public WolfSSLOutputStream(WolfSSLSession ssl, WolfSSLSocket socket) {
             this.ssl = ssl;
-            this.socket = socket; /* parent socket */
-            this.isClosed = false;
+            this.socket = socket;
         }
 
-        /**
-         * Non standard method to check if this OutputStream has been
-         * closed. This is used by WolfSSLSocket to check if the associated
-         * WolfSSLOutputStream has been closed before calling freeSSL()
-         * internally.
-         *
-         * @return true if this OutputStream has been closed, otherwise false
-         */
-        public boolean isClosed() {
-            return this.isClosed;
-        }
-
-        /**
-         * Close OutputStream, but gives caller option to close underlying
-         * Socket or not.
-         *
-         * @param closeSocket close underlying WolfSSLSocket if set to true,
-         *        otherwise if false leave WolfSSLSocket open.
-         */
-        protected void close(boolean closeSocket) throws IOException {
-
-            if (isClosing.compareAndSet(false, true)) {
-
-                if (closeSocket) {
-                    if (this.socket == null || this.isClosed) {
-                        /* Reset "is closing" state to false and return */
-                        isClosing.set(false);
-                        return;
-                    }
-
-                    if (this.socket.isClosed()) {
-                        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                            () -> "socket (output) already closed");
-                    }
-                    else {
-                        this.socket.close();
-                        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                            () -> "socket (output) closed: " + this.socket);
-                    }
-                }
-
-                this.isClosed = true;
-
-                /* Reset "is closing" state to false, now closed */
-                isClosing.set(false);
-            }
-            else {
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "OutputStream already in process of being closed");
-            }
-
-            return;
-        }
-
-        /**
-         * Close OutputStream, also closes internal WolfSSLSocket.
-         */
+        @Override
         public void close() throws IOException {
-            this.close(true);
+            this.socket.close();
         }
 
+        @Override
         public void write(int b) throws IOException {
             byte[] data = new byte[1];
             data[0] = (byte)(b & 0xFF);
@@ -3153,12 +3994,13 @@ public class WolfSSLSocket extends SSLSocket {
             this.write(data, 0, 1);
         }
 
+        @Override
         public void write(byte[] b) throws IOException {
             this.write(b, 0, b.length);
         }
 
-        public synchronized void write(byte[] b, int off, int len)
-            throws IOException {
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
 
             int ret;
 
@@ -3166,62 +4008,57 @@ public class WolfSSLSocket extends SSLSocket {
                 throw new NullPointerException("Input array is null");
             }
 
-            if (socket == null) {
+            if (socket.closeRequested || socket.connectionClosed) {
                 throw new SocketException("Socket is closed");
             }
+
+            if (off < 0 || len < 0 || len > (b.length - off)) {
+                throw new IndexOutOfBoundsException(
+                    "Array index out of bounds");
+            }
+            if (len == 0) {
+                return;
+            }
+
+            socket.ensureHandshake();
 
             /* Enter I/O op before state checks below, so close() either
              * defers ssl.freeSSL() until this write exits or the checks
              * below throw before the SSL session is used */
+            lock.lock();
             socket.enterIOOperation();
 
             try {
-                /* check if socket is closing */
-                if (isClosing.get()) {
-                    throw new SocketException(
-                        "OutputStream in process of being closed");
-                }
-
                 /* check if socket is closed */
-                if (this.isClosed || socket.isClosed()) {
+                if (socket.closeRequested || socket.isClosed()) {
                     throw new SocketException("Socket is closed");
                 }
 
-                /* Wait for any in-progress handshake to finish, then drive
-                 * one here if needed. Keeps ssl.write() off a WOLFSSL* whose
-                 * handshake is still running under ioLock. The helper throws
-                 * if the connection has already been closed. */
-                try {
-                    if (socket.waitForHandshakeThenCheckStart()) {
-                        socket.startHandshake();
-                    }
-                } catch (SocketTimeoutException e) {
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "got socket timeout in write()");
-                    throw e;
-                }
-
-                if (off < 0 || len < 0 || (off + len) > b.length) {
-                    throw new IndexOutOfBoundsException(
-                        "Array index out of bounds");
-                }
-
                 int err;
-                int timeout = socket.getSoTimeout();
+                int timeout = !JAVA_IO ? socket.getSoTimeout() : 0;
 
-                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                    () -> "ssl.write() socket timeout = " + timeout);
+                if (WolfSSLDebug.DEBUG) {
+                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                        () -> "ssl.write() socket timeout = " + timeout);
+                }
 
                 /* Scope the freed-session catch to ssl.write() only, so a
                  * close() racing an implicit handshake above propagates
                  * unchanged */
                 try {
-                    ret = ssl.write(b, off, len, timeout);
-                    err = ssl.getError(ret);
+                    if (!JAVA_IO) {
+                        ret = ssl.write(b, off, len, timeout);
+                        err = ssl.getError(ret);
+                    } else {
+                        ret = socket.transfer(b, off, len, true);
+                        err = socket.writeError;
+                    }
 
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "ssl.write(off: " + off + ", len: " + len +
-                        ") returned ret = " + ret + ", err = " + err);
+                    if (WolfSSLDebug.DEBUG) {
+                        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                            () -> "ssl.write(off: " + off + ", len: " + len +
+                            ") returned ret = " + ret + ", err = " + err);
+                    }
 
                     /* check for end of stream */
                     if (err == WolfSSL.SSL_ERROR_ZERO_RETURN) {
@@ -3242,7 +4079,7 @@ public class WolfSSLSocket extends SSLSocket {
                         /* A blocked write() fails when close() from another
                          * thread closes the transport. Report that as a
                          * closed socket, matching the check above. */
-                        if (this.isClosed || socket.isClosed()) {
+                        if (socket.closeRequested || socket.isClosed()) {
                             throw new SocketException("Socket is closed");
                         }
 
@@ -3261,6 +4098,7 @@ public class WolfSSLSocket extends SSLSocket {
                 }
             } finally {
                 /* Exit I/O operation */
+                lock.unlock();
                 socket.exitIOOperation();
             }
         }
