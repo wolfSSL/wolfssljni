@@ -1856,7 +1856,7 @@ public class WolfSSLSocketTest {
                 continue;
             }
 
-            /* Switch both sockets, before and after key and cert loaded */
+            /* Switch both sockets, before and after getting a stream */
             switchClientModeAndConnect(protocol, false);
             switchClientModeAndConnect(protocol, true);
         }
@@ -1864,7 +1864,7 @@ public class WolfSSLSocketTest {
 
     /* Connecting socket switches to server, accepted socket to client */
     private void switchClientModeAndConnect(String protocol,
-        boolean keysLoaded) throws Exception {
+        boolean getStream) throws Exception {
 
         SSLContext ctx = tf.createSSLContext(protocol, ctxProvider);
         ExecutorService es = Executors.newSingleThreadExecutor();
@@ -1877,8 +1877,8 @@ public class WolfSSLSocketTest {
             server.setSoTimeout(10000);
             client.setSoTimeout(10000);
 
-            if (keysLoaded) {
-                /* Loads key and cert without starting handshake */
+            if (getStream) {
+                /* Does not start handshake */
                 server.getInputStream();
                 client.getInputStream();
             }
