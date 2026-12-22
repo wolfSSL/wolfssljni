@@ -252,7 +252,9 @@ public final class WolfSSLAltName implements Serializable {
     /**
      * Returns the ASN.1 DER-encoded value for otherName type.
      *
-     * @return copy of value bytes, or null if not otherName type
+     * @return copy of value bytes, or null if not otherName type or the
+     *         value is not available. Always null when wolfSSL JNI is built
+     *         against native wolfSSL older than 5.7.4.
      */
     public byte[] getOtherNameValue() {
         if (otherNameValue != null) {
@@ -268,8 +270,8 @@ public final class WolfSSLAltName implements Serializable {
      * UTF8String. The method handles simple ASN.1 UTF8String (tag 0x0C)
      * encoding.
      *
-     * @return decoded string value, or null if parsing fails or not
-     *         otherName type
+     * @return decoded string value, or null if parsing fails, the value is
+     *         not available (see getOtherNameValue()), or not otherName type
      */
     public String getOtherNameValueAsString() {
         if (type != TYPE_OTHER_NAME || otherNameValue == null ||

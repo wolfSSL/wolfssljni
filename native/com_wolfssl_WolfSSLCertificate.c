@@ -2533,6 +2533,8 @@ JNIEXPORT jstring JNICALL Java_com_wolfssl_WolfSSLCertificate_X509_1get_1next_1a
  * Each inner array contains:
  *   - For most types: [Integer type, String value]
  *   - For otherName (type 0): [Integer 0, String oid, byte[] value]
+ *     where value is null if it could not be DER encoded, and always null
+ *     with wolfSSL older than 5.7.4 (no wolfSSL_i2d_ASN1_TYPE())
  *   - For iPAddress (type 7): [Integer 7, byte[] value]
  *
  * GeneralName types (from RFC 5280):
@@ -2640,11 +2642,13 @@ JNIEXPORT jobjectArray JNICALL Java_com_wolfssl_WolfSSLCertificate_X509_1get_1su
             {
                 /* For otherName: [type, oid_string, value_bytes] */
                 int oidLen = 0;
+                WOLFSSL_ASN1_OBJECT* oidObj = NULL;
+                char oidBuf[MAX_OID_STRING_SZ];
+            #if LIBWOLFSSL_VERSION_HEX >= 0x05007004
                 int derSz = 0;
                 unsigned char* derBuf = NULL;
-                WOLFSSL_ASN1_OBJECT* oidObj = NULL;
                 WOLFSSL_ASN1_TYPE* valueType = NULL;
-                char oidBuf[MAX_OID_STRING_SZ];
+            #endif
 
                 innerSize = 3;
                 innerArray = (*jenv)->NewObjectArray(jenv, innerSize,
@@ -2684,7 +2688,10 @@ JNIEXPORT jobjectArray JNICALL Java_com_wolfssl_WolfSSLCertificate_X509_1get_1su
                     }
                 }
 
-                /* Get and set value bytes (ASN.1 encoded) */
+            #if LIBWOLFSSL_VERSION_HEX >= 0x05007004
+                /* Get and set value bytes (ASN.1 encoded). Needs
+                 * wolfSSL_i2d_ASN1_TYPE(), added in wolfSSL 5.7.4. Left null
+                 * with older versions. */
                 if ((entry->d.otherName != NULL) &&
                     (entry->d.otherName->value != NULL)) {
 
@@ -2716,6 +2723,7 @@ JNIEXPORT jobjectArray JNICALL Java_com_wolfssl_WolfSSLCertificate_X509_1get_1su
                         }
                     }
                 }
+            #endif
                 break;
             }
 

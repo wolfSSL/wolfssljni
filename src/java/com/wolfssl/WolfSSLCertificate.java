@@ -2706,7 +2706,9 @@ public class WolfSSLCertificate implements Serializable {
      *   - For most types (1,2,4,6,8): [Integer type, String value]
      *   - For iPAddress (type 7): [Integer 7, byte[] ipAddressBytes]
      *   - For otherName (type 0): [Integer 0, String oid, byte[] valueBytes]
-     *     where valueBytes is the ASN.1 DER encoded value
+     *     where valueBytes is the ASN.1 DER encoded value, or null if not
+     *     available. valueBytes is always null when wolfSSL JNI is built
+     *     against native wolfSSL older than 5.7.4.
      *
      * GeneralName types (from RFC 5280):
      *   0 = otherName - includes OID and ASN.1 encoded value
@@ -2730,7 +2732,9 @@ public class WolfSSLCertificate implements Serializable {
      *         String oid = (String) san.get(1);
      *         if ("1.3.6.1.4.1.311.20.2.3".equals(oid)) {
      *             byte[] valueBytes = (byte[]) san.get(2);
-     *             &#47;* Parse ASN.1 DER encoded UTF8String to get UPN *&#47;
+     *             if (valueBytes != null) {
+     *                 &#47;* Parse DER encoded UTF8String to get UPN *&#47;
+     *             }
      *         }
      *     }
      * }
