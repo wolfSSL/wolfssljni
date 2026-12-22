@@ -75,11 +75,11 @@ public class WolfSSLEngineHelper {
     private volatile WolfSSLSession ssl = null;
     private WolfSSLImplementSSLSession session = null;
 
-    /* Alias selected in loadKeyAndCertChain, copied onto the session at
+    /* Alias selected in chooseLocalCertAlias(), copied onto the session at
      * handshake init so per-session identity survives later connections. */
     private String localCertAlias = null;
 
-    /* True once loadKeyAndCertChain() has chosen localCertAlias */
+    /* True once localCertAlias has been chosen for current clientMode */
     private boolean localCertAliasChosen = false;
 
     private WolfSSLParameters params = null;
@@ -408,7 +408,7 @@ public class WolfSSLEngineHelper {
          * (D)TLS <= 1.2, but TLS 1.3 does not tie cert type to the group.
          * Use the context protocol version, not the enabled protocols
          * list: cert selection can run before the app finishes configuring
-         * the session (ex: SSLEngine.getSession() loads the cert), while
+         * the session (ex: SSLEngine.getSession() chooses alias), while
          * a (D)TLS 1.3-only context can never negotiate lower. */
         WolfSSL.TLS_VERSION ctxVersion =
             this.authStore.getProtocolVersion();
@@ -417,13 +417,48 @@ public class WolfSSLEngineHelper {
     }
 
     /**
-     * Loads the private key and certificate chain for this
-     * SSLSocket/SSLEngine to be used for performing authentication of
-     * this peer during the handshake.
+     * Choose the X509KeyManager alias to use for this SSLSocket/SSLEngine,
+     * if not already chosen for the current client/server mode.
+     *
+     * @param sock Socket or SSLSocket associated with this connection, may
+     *        be null if engine is used instead
+     * @param engine SSLEngine associated with this connection, may be null
+     *        if sock used instead
+     */
+    protected synchronized void chooseLocalCertAlias(
+        Socket sock, SSLEngine engine) {
+
+        final String alias;    /* KeyStore alias holding private key */
+        X509KeyManager km = this.authStore.getX509KeyManager();
+
+        if (km == null || this.localCertAliasChosen) {
+            return;
+        }
+
+        /* Ask X509KeyManager to choose correct client alias from which to
+         * load private key / cert chain */
+        alias = GetKeyAndCertChainAlias(km, sock, engine);
+        authStore.setCertAlias(alias);
+        this.localCertAlias = alias;
+        this.localCertAliasChosen = true;
+
+        /* Set alias on session */
+        if (this.session != null) {
+            this.session.replaceLocalCertAlias(alias);
+        }
+    }
+
+    /**
+     * Loads the private key and certificate chain for this SSLSocket/SSLEngine
+     * to be used for performing authentication of this peer during the
+     * handshake.
      *
      * If there is no X509KeyManager in our WolfSSLAuthStore, skips loading
      * private key and certificate. This means SSLContext.init() was
      * initialized with a null KeyManager.
+     *
+     * Should only be called at handshake start, once client/server mode is
+     * final, since this does not unload a key or certificate loaded earlier.
      *
      * @param sock Socket or SSLSocket associated with this connection, may
      *        be null if engine is used instead
@@ -450,6 +485,11 @@ public class WolfSSLEngineHelper {
             throw new WolfSSLException("WolfSSLAuthStore is null");
         }
 
+        /* Already loaded, in an earlier attempt to start handshake */
+        if (this.handshakeStarted) {
+            return;
+        }
+
         km = this.authStore.getX509KeyManager();
         if (km == null) {
             WolfSSLDebug.log(getClass(), WolfSSLDebug.ERROR,
@@ -457,17 +497,11 @@ public class WolfSSLEngineHelper {
             return;
         }
 
-        /* Ask X509KeyManager to choose correct client alias from which
-         * to load private key / cert chain */
-        alias = GetKeyAndCertChainAlias(km, sock, engine);
-        authStore.setCertAlias(alias);
-        this.localCertAlias = alias;
-        this.localCertAliasChosen = true;
-
-        /* Set alias on session */
-        if (this.session != null) {
-            this.session.setLocalCertAlias(alias);
-        }
+        /* Ignore any alias chosen before the handshake by getSession(), SNI
+         * or keys in KeyManager may have changed since */
+        this.localCertAliasChosen = false;
+        chooseLocalCertAlias(sock, engine);
+        alias = this.localCertAlias;
 
         /* Load private key into WOLFSSL session */
         PrivateKey privKey = km.getPrivateKey(alias);
@@ -596,7 +630,7 @@ public class WolfSSLEngineHelper {
     }
 
     /**
-     * Get the cert alias this connection loaded its key and cert from.
+     * Get the cert alias chosen for this connection.
      *
      * @return alias, or null if none has been chosen
      */
@@ -619,6 +653,11 @@ public class WolfSSLEngineHelper {
             this.session = new WolfSSLImplementSSLSession(authStore);
             if (this.localCertAliasChosen) {
                 this.session.setLocalCertAlias(this.localCertAlias);
+            }
+            /* Keep client SNI already configured, params null after close */
+            if (this.clientMode && this.params != null) {
+                this.session.setSNIServerNames(WolfSSLParametersHelper
+                    .decoupleParams(this.params).getServerNames());
             }
         }
         return this.session;
@@ -787,6 +826,12 @@ public class WolfSSLEngineHelper {
         if (this.handshakeStarted || this.ssl.handshakeDone()) {
             throw new IllegalArgumentException("setUseClientMode() not " +
                 "allowed after handshake has begun");
+        }
+
+        if (mode != this.clientMode) {
+            /* Cert alias and session were set up for the other mode */
+            this.localCertAliasChosen = false;
+            this.session = null;
         }
 
         this.clientMode = mode;

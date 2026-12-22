@@ -30,6 +30,7 @@ import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Enumeration;
@@ -61,10 +62,12 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.ServerSocket;
+import java.nio.ByteBuffer;
 import java.security.Principal;
 import java.security.PrivateKey;
 import java.security.cert.CertificateEncodingException;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.ExtendedSSLSession;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509KeyManager;
@@ -503,7 +506,7 @@ public class WolfSSLSessionTest {
         SSLContext ctx = tf.createSSLContext(
             "TLS", engineProvider, null, new KeyManager[] { km });
 
-        /* getSession() before a handshake loads each engine's alias */
+        /* getSession() before a handshake chooses each engine's alias */
         km.setForcedServerAlias("server");
         SSLEngine a = ctx.createSSLEngine();
         a.setUseClientMode(false);
@@ -562,7 +565,7 @@ public class WolfSSLSessionTest {
             }
         }
 
-        /* Another connection on this context then loads "client" */
+        /* Another connection on this context then chooses "client" */
         km.setForcedServerAlias("client");
         SSLEngine engine = ctx.createSSLEngine();
         engine.setUseClientMode(false);
@@ -577,6 +580,293 @@ public class WolfSSLSessionTest {
         SSLSocket unused = (SSLSocket)ctx.getSocketFactory().createSocket();
         unused.close();
         assertLocalIdentity(unused.getSession(), km, null);
+    }
+
+    @Test
+    public void testLocalIdentityChosenAtHandshake() throws Exception {
+
+        Assume.assumeTrue(WolfSSL.RsaEnabled());
+
+        ForcedAliasKeyManager km = forcedAliasKm();
+        SSLContext ctx = identityCtx(km, null);
+        SSLEngine server = ctx.createSSLEngine();
+        SSLEngine client = ctx.createSSLEngine("alias-change", 44444);
+        server.setUseClientMode(false);
+        client.setUseClientMode(true);
+
+        /* KeyManager may answer differently by the time of handshake, ex:
+         * once SNI is known or after its keys are reloaded */
+        km.setForcedServerAlias("client");
+        SSLSession early = server.getSession();
+        assertLocalIdentity(early, km, "client");
+        km.setForcedServerAlias("server");
+
+        assertEquals(0, tf.testConnection(server, client, null, null, "alias"));
+        assertIdentities(server.getSession(), client.getSession(), km, null);
+        assertLocalIdentity(early, km, "server");
+    }
+
+    @Test
+    public void testLocalIdentityChosenBySNI() throws Exception {
+
+        Assume.assumeTrue(WolfSSL.RsaEnabled());
+
+        final List<SNIServerName> sni =
+            Arrays.asList(new SNIHostName("www.example.com"));
+
+        /* Default is "client" for server, no alias for client */
+        ForcedAliasKeyManager km = new ForcedAliasKeyManager(forcedAliasKm()) {
+            private boolean sniMatches(SSLEngine engine) {
+                return sni.equals(((ExtendedSSLSession)
+                    engine.getHandshakeSession()).getRequestedServerNames());
+            }
+
+            @Override
+            public String chooseEngineServerAlias(String keyType,
+                Principal[] issuers, SSLEngine engine) {
+                return sniMatches(engine) ? "server" : "client";
+            }
+
+            @Override
+            public String chooseEngineClientAlias(String[] keyType,
+                Principal[] issuers, SSLEngine engine) {
+                return sniMatches(engine) ? "client" : null;
+            }
+        };
+        SSLContext ctx = identityCtx(km, null);
+        SSLEngine server = ctx.createSSLEngine();
+        SSLEngine client = ctx.createSSLEngine();
+
+        /* Server must use names from ClientHello, not its own */
+        server.setUseClientMode(false);
+        SSLParameters params = server.getSSLParameters();
+        params.setNeedClientAuth(true);
+        params.setServerNames(Arrays.asList(new SNIHostName("unused")));
+        server.setSSLParameters(params);
+        assertLocalIdentity(server.getSession(), km, "client");
+
+        /* Client must keep names set before its mode */
+        params = client.getSSLParameters();
+        params.setServerNames(sni);
+        client.setSSLParameters(params);
+        client.setUseClientMode(true);
+        assertEquals(sni, ((ExtendedSSLSession)client.getSession())
+            .getRequestedServerNames());
+
+        /* Start server with ClientHello, testConnection() may wrap() first */
+        ByteBuffer hello = ByteBuffer.allocateDirect(
+            client.getSession().getPacketBufferSize());
+        client.wrap(ByteBuffer.allocate(0), hello);
+        hello.flip();
+        server.unwrap(hello, ByteBuffer.allocate(
+            server.getSession().getApplicationBufferSize()));
+
+        assertEquals(0, tf.testConnection(server, client, null, null, "sni"));
+        assertIdentities(server.getSession(), client.getSession(), km,
+            "client");
+
+        /* Empty list clears names set earlier */
+        client = ctx.createSSLEngine();
+        client.setUseClientMode(true);
+        client.setSSLParameters(params);
+        params.setServerNames(new ArrayList<SNIServerName>());
+        client.setSSLParameters(params);
+        client.beginHandshake();
+        assertLocalIdentity(client.getSession(), km, null);
+    }
+
+    @Test
+    public void testLocalIdentityKeptOnHandshakeRetry() throws Exception {
+
+        Assume.assumeTrue(WolfSSL.RsaEnabled());
+
+        ForcedAliasKeyManager km = forcedAliasKm();
+        SSLContext ctx = identityCtx(km, null);
+        SSLEngine server = ctx.createSSLEngine();
+        SSLEngine client = ctx.createSSLEngine("retry", 44444);
+        server.setUseClientMode(false);
+        client.setUseClientMode(true);
+
+        /* Loads "server", then fails to start handshake */
+        server.setEnableSessionCreation(false);
+        try {
+            server.beginHandshake();
+            fail("handshake started with session creation disabled");
+        } catch (SSLHandshakeException e) {
+            /* expected */
+        }
+
+        /* Retry must not choose alias or load key and cert again */
+        km.setForcedServerAlias("client");
+        server.setEnableSessionCreation(true);
+        assertEquals(0,
+            tf.testConnection(server, client, null, null, "retry"));
+        assertIdentities(server.getSession(),
+            client.getSession(), km, null);
+    }
+
+    @Test
+    public void testUnusableKeyReportedAtHandshake() throws Exception {
+
+        Assume.assumeTrue(WolfSSL.RsaEnabled());
+
+        /* Valid alias and chain, but private key has no encoding */
+        ForcedAliasKeyManager km = new ForcedAliasKeyManager(forcedAliasKm()) {
+            @Override
+            public PrivateKey getPrivateKey(String alias) {
+                return new PrivateKey() {
+                    @Override
+                    public String getAlgorithm() {
+                        return "RSA";
+                    }
+
+                    @Override
+                    public String getFormat() {
+                        return "PKCS#8";
+                    }
+
+                    @Override
+                    public byte[] getEncoded() {
+                        return null;
+                    }
+                };
+            }
+        };
+        SSLContext ctx = identityCtx(km, "client");
+
+        SSLEngine engine = ctx.createSSLEngine();
+        engine.setUseClientMode(false);
+        assertNotNull(engine.getSession());
+        try {
+            engine.beginHandshake();
+            fail("SSLEngine handshake started with unusable key");
+        } catch (SSLException e) {
+            assertTrue(e.getCause() instanceof WolfSSLException);
+        }
+
+        try (ServerSocket listener = WolfSSLTestFactory.createServerSocket(0);
+             SSLSocket sock = (SSLSocket)ctx.getSocketFactory().createSocket(
+                InetAddress.getLoopbackAddress(), listener.getLocalPort())) {
+
+            sock.setSoTimeout(10000);
+            assertNotNull(sock.getInputStream());
+            try {
+                sock.startHandshake();
+                fail("SSLSocket handshake started with unusable key");
+            } catch (SSLException e) {
+                assertTrue(e.getCause() instanceof WolfSSLException);
+            }
+        }
+    }
+
+    @Test
+    public void testLocalIdentityAfterClientModeSwitch() throws Exception {
+
+        Assume.assumeTrue(WolfSSL.RsaEnabled());
+
+        /* Client side selects its own alias, or none */
+        for (String clientAlias : new String[] { "client", null }) {
+            ForcedAliasKeyManager km = forcedAliasKm();
+            SSLContext ctx = identityCtx(km, clientAlias);
+            SSLEngine server = ctx.createSSLEngine();
+            SSLEngine client = ctx.createSSLEngine("mode-switch", 44444);
+
+            /* getSession() chooses an alias for the mode set so far */
+            server.setUseClientMode(true);
+            server.getSession();
+            client.setUseClientMode(false);
+            client.getSession();
+
+            server.setUseClientMode(false);
+            server.setWantClientAuth(true);
+            client.setUseClientMode(true);
+            assertLocalIdentity(server.getSession(), km, "server");
+            assertLocalIdentity(client.getSession(), km, clientAlias);
+
+            assertEquals(0, tf.testConnection(server, client, null,
+                null, "switch"));
+            assertIdentities(server.getSession(), client.getSession(),
+                km, clientAlias);
+        }
+    }
+
+    @Test
+    public void testLocalIdentityAfterClientModeSwitchSocket()
+        throws Exception {
+
+        Assume.assumeTrue(WolfSSL.RsaEnabled());
+
+        for (String clientAlias : new String[] { "client", null }) {
+            ForcedAliasKeyManager km = forcedAliasKm();
+            SSLContext ctx = identityCtx(km, clientAlias);
+            ExecutorService es = Executors.newSingleThreadExecutor();
+
+            try (SSLServerSocket ss =
+                    WolfSSLTestFactory.createServerSocket(ctx, 0);
+                 SSLSocket server = (SSLSocket)ctx.getSocketFactory()
+                    .createSocket(InetAddress.getLoopbackAddress(),
+                        ss.getLocalPort());
+                 SSLSocket client = (SSLSocket)ss.accept()) {
+
+                server.setSoTimeout(10000);
+                client.setSoTimeout(10000);
+
+                /* Must not load key and cert for the mode set so far */
+                server.getInputStream();
+                client.getInputStream();
+
+                server.setUseClientMode(false);
+                server.setWantClientAuth(true);
+                client.setUseClientMode(true);
+
+                Future<Void> f = es.submit(() -> {
+                    server.startHandshake();
+                    server.getOutputStream().write('A');
+                    return null;
+                });
+                client.startHandshake();
+                assertEquals('A', client.getInputStream().read());
+                f.get(10, TimeUnit.SECONDS);
+                assertIdentities(server.getSession(),
+                    client.getSession(), km, clientAlias);
+            } finally {
+                es.shutdownNow();
+            }
+        }
+    }
+
+    /* Context for both sides, client side selects clientAlias */
+    private SSLContext identityCtx(ForcedAliasKeyManager km,
+        String clientAlias) throws Exception {
+
+        km.setForcedServerAlias("server");
+        km.setForcedClientAlias(clientAlias);
+        return tf.createSSLContext("TLS", engineProvider,
+            tf.createTrustManager("SunX509", tf.caJKS, engineProvider),
+            new KeyManager[] { km });
+    }
+
+    /* Each side reports, and sent its peer, the cert for its own alias */
+    private static void assertIdentities(SSLSession server,
+        SSLSession client, X509KeyManager km, String clientAlias)
+        throws Exception {
+
+        assertLocalIdentity(server, km, "server");
+        assertLocalIdentity(client, km, clientAlias);
+        assertEquals(km.getCertificateChain("server")[0],
+            client.getPeerCertificates()[0]);
+
+        if (clientAlias != null) {
+            assertEquals(km.getCertificateChain(clientAlias)[0],
+                server.getPeerCertificates()[0]);
+            return;
+        }
+        try {
+            server.getPeerCertificates();
+            fail("client without an alias sent a certificate");
+        } catch (SSLPeerUnverifiedException e) {
+            /* expected */
+        }
     }
 
     /* SSLEngine connections to one peer: 1 caches a session with "client",
