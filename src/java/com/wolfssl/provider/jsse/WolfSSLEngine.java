@@ -79,12 +79,9 @@ public class WolfSSLEngine extends SSLEngine {
     /* Does TLS handshake need initialization */
     private boolean needInit = true;
 
-    /* True while LoadCertAndKey() asks the X509KeyManager for an alias */
+    /* True while asking the X509KeyManager for an alias */
     private boolean loadingCertAndKey = false;
     private final Object initLock = new Object();
-
-    /* Have cert/key been loaded? */
-    private boolean certKeyLoaded = false;
 
     private boolean inBoundOpen = true;
     private boolean outBoundOpen = true;
@@ -261,21 +258,15 @@ public class WolfSSLEngine extends SSLEngine {
     }
 
     /**
-     * Loads the key and certificate for this SSLEngine if not loaded yet.
+     * Loads the key and certificate for this SSLEngine.
      *
      * @throws SSLException on error
      */
     private synchronized void LoadCertAndKey() throws SSLException {
 
-        /* Load cert and key */
-        if (certKeyLoaded) {
-            return;
-        }
-
         try {
             this.loadingCertAndKey = true;
             this.engineHelper.loadKeyAndCertChain(null, this);
-            certKeyLoaded = true;
         } catch (CertificateEncodingException | IOException |
                  WolfSSLException e) {
             WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
@@ -2258,10 +2249,11 @@ public class WolfSSLEngine extends SSLEngine {
             () -> "entered getSession()");
 
         try {
-            /* Need cert loaded for getSession().getLocalCertificates() */
-            LoadCertAndKey();
-        } catch (SSLException e) {
-            return null;
+            /* Need alias chosen for getSession().getLocalCertificates() */
+            this.loadingCertAndKey = true;
+            this.engineHelper.chooseLocalCertAlias(null, this);
+        } finally {
+            this.loadingCertAndKey = false;
         }
 
         return this.engineHelper.getSession();
@@ -2671,9 +2663,10 @@ public class WolfSSLEngine extends SSLEngine {
         if (params != null) {
             WolfSSLParametersHelper.importParams(params, this.params);
 
-            /* Store SNI server names in the session for potential resumption */
-            if (params.getServerNames() != null &&
-                    !params.getServerNames().isEmpty()) {
+            /* Store SNI server names in the session for potential resumption.
+             * Client only, server gets names from the ClientHello. */
+            if (this.engineHelper.getUseClientMode() &&
+                params.getServerNames() != null) {
 
                 WolfSSLImplementSSLSession session =
                     (WolfSSLImplementSSLSession)this.getSession();

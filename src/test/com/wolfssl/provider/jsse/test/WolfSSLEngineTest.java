@@ -4245,7 +4245,7 @@ public class WolfSSLEngineTest {
             server.setUseClientMode(true);
             client.setUseClientMode(false);
 
-            /* Loads key and cert without starting handshake */
+            /* Chooses cert alias without starting handshake */
             server.getSession();
             client.getSession();
 

@@ -116,8 +116,7 @@ public class WolfSSLSocket extends SSLSocket {
     /* lock for get/set of SO timeout */
     private final Object timeoutLock = new Object();
 
-    /* lock and status for WolfSSLSocket initialization */
-    private boolean isInitialized = false;
+    /* lock for WolfSSLSocket initialization */
     private final Object initLock = new Object();
 
     /** ALPN selector callback, if set */
@@ -517,23 +516,19 @@ public class WolfSSLSocket extends SSLSocket {
     /**
      * Initialize this WolfSSLSocket.
      *
-     * Internal method, should be called before any handshake, I/O, or
-     * other operations are conducted that would rely on a set up key/cert,
-     * file descriptor, or I/O callback.
+     * Internal method, should be called before any handshake, I/O, or other
+     * operations are conducted that would rely on a set up file descriptor
+     * or I/O callback.
      *
      * This logic is not included directly in WolfSSLSocket constructors
      * to avoid possible 'this' escape before subclass is fully initialized
      * when using 'this' from setFd().
-     *
-     * @throws IOException if initialization fails
      */
-    private void checkAndInitSSLSocket() throws IOException {
+    private void checkAndInitSSLSocket() {
 
         synchronized (initLock) {
 
-            /* If underlying Socket connected, set fd. Check before
-             * initialized flag, since we may have already initialized
-             * certs/keys but not fd in previous call */
+            /* If underlying Socket connected, set fd */
             if (!this.fdSet && isConnected()) {
                 try {
                     setFd();
@@ -542,35 +537,30 @@ public class WolfSSLSocket extends SSLSocket {
                         () -> "Failed to set native fd, may try again later");
                 }
             }
+        }
+    }
 
-            if (isInitialized) {
-                return;
+    /**
+     * Load private key and cert chain from WolfSSLAuthStore.
+     *
+     * @throws SSLException if loading fails
+     */
+    private void loadKeyAndCertChain() throws SSLException {
+
+        WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+            () -> "loading private key and cert chain");
+
+        try {
+            if (this.socket != null) {
+                EngineHelper.loadKeyAndCertChain(this.socket, null);
+            } else {
+                EngineHelper.loadKeyAndCertChain(this, null);
             }
+            this.localCertAlias = EngineHelper.getLocalCertAlias();
 
-            try {
-                /* Load private key and cert chain from WolfSSLAuthStore */
-                if (EngineHelper != null) {
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "loading private key and cert chain");
-
-                    if (this.socket != null) {
-                        EngineHelper.loadKeyAndCertChain(this.socket, null);
-                    } else {
-                        EngineHelper.loadKeyAndCertChain(this, null);
-                    }
-                    this.localCertAlias = EngineHelper.getLocalCertAlias();
-
-                } else {
-                    throw new WolfSSLException(
-                        "EngineHelper null, cannot load key and cert chain");
-                }
-
-                isInitialized = true;
-
-            } catch (WolfSSLException | CertificateEncodingException |
-                     IOException e) {
-                throw new IOException(e);
-            }
+        } catch (WolfSSLException | CertificateEncodingException |
+                 IOException e) {
+            throw new SSLException(e);
         }
     }
 
@@ -1593,6 +1583,8 @@ public class WolfSSLSocket extends SSLSocket {
             }
 
             if (handshakeInitCalled == false) {
+                loadKeyAndCertChain();
+
                 /* will throw SSLHandshakeException if session creation is
                    not allowed */
                 EngineHelper.initHandshake(this);
