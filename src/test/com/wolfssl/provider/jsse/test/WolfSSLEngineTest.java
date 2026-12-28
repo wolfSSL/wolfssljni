@@ -23,6 +23,7 @@ package com.wolfssl.provider.jsse.test;
 
 import com.wolfssl.WolfSSL;
 import com.wolfssl.WolfSSLException;
+import com.wolfssl.provider.jsse.WolfSSLParameters;
 import com.wolfssl.provider.jsse.WolfSSLProvider;
 import java.io.EOFException;
 import java.io.IOException;
@@ -31,6 +32,7 @@ import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
 import java.security.NoSuchAlgorithmException;
 import java.security.NoSuchProviderException;
 import java.security.KeyManagementException;
@@ -60,6 +62,7 @@ import javax.net.ssl.KeyManager;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SNIMatcher;
+import javax.net.ssl.SNIServerName;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.X509TrustManager;
 import javax.net.ssl.X509ExtendedTrustManager;
@@ -1326,6 +1329,102 @@ public class WolfSSLEngineTest {
                     "wolfjsse.clientSessionCache.disabled", originalProp);
             }
         }
+    }
+
+    /**
+     * Get SNI from ClientHello of a new client SSLEngine for
+     * "www.example.com", after setting each of the given SSLParameters.
+     *
+     * @return SNI host name, or empty String if none was sent
+     */
+    private String getClientHelloSNI(SSLParameters... params)
+        throws Exception {
+
+        SSLEngine engine = this.ctx.createSSLEngine("www.example.com", 443);
+        engine.setUseClientMode(true);
+        for (SSLParameters p : params) {
+            engine.setSSLParameters(p);
+        }
+
+        ByteBuffer out = ByteBuffer.allocate(
+            engine.getSession().getPacketBufferSize());
+        engine.wrap(ByteBuffer.allocate(0), out);
+
+        byte[] sni = new byte[64];
+        int len = WolfSSL.getSNIFromBuffer(
+            Arrays.copyOf(out.array(), out.position()),
+            (byte)WolfSSL.WOLFSSL_SNI_HOST_NAME, sni);
+
+        return new String(sni, 0, len, StandardCharsets.US_ASCII);
+    }
+
+    @Test
+    public void testEmptyAndNullServerNames() throws Exception {
+
+        Assume.assumeTrue(WolfSSL.getSNIFromBuffer(new byte[1], (byte)0,
+            new byte[0]) != WolfSSL.NOT_COMPILED_IN);
+
+        final List<SNIServerName> names =
+            Arrays.asList(new SNIHostName("sni.example.com"));
+
+        SSLParameters unset = new SSLParameters();
+        SSLParameters empty = new SSLParameters();
+        empty.setServerNames(new ArrayList<SNIServerName>());
+        SSLParameters named = new SSLParameters();
+        named.setServerNames(names);
+        SSLParameters wolfUnset = new WolfSSLParameters();
+        SSLParameters wolfNamed = new WolfSSLParameters();
+        wolfNamed.setServerNames(names);
+
+        this.ctx = tf.createSSLContext("TLS", engineProvider);
+
+        /* Engine host name is sent if names were never set */
+        assertEquals("www.example.com", getClientHelloSNI());
+        assertEquals("www.example.com", getClientHelloSNI(unset));
+
+        /* Empty list disables SNI */
+        assertEquals("", getClientHelloSNI(empty));
+        assertEquals("", getClientHelloSNI(named, empty));
+
+        /* Null keeps names set earlier */
+        assertEquals("", getClientHelloSNI(empty, unset));
+        assertEquals("sni.example.com", getClientHelloSNI(named, unset));
+        assertEquals("sni.example.com", getClientHelloSNI(named, wolfUnset));
+
+        /* Names set on WolfSSLParameters are used */
+        assertEquals("sni.example.com", getClientHelloSNI(wolfNamed));
+    }
+
+    /**
+     * Resumed session sends its cached SNI, even if server names are set to
+     * an empty list.
+     */
+    @Test
+    public void testEmptyServerNamesOnResumption() throws Exception {
+
+        /* Requires WOLFSSL_ALWAYS_KEEP_SNI, enabled by default with
+         * --enable-jni in wolfSSL 5.7.6+ (PR 8283) */
+        Assume.assumeTrue(WolfSSL.getLibVersionHex() >= 0x05007006L);
+        Assume.assumeTrue(WolfSSL.getSNIFromBuffer(new byte[1], (byte)0,
+            new byte[0]) != WolfSSL.NOT_COMPILED_IN);
+        Assume.assumeFalse("true".equalsIgnoreCase(
+            Security.getProperty("wolfjsse.clientSessionCache.disabled")));
+
+        this.ctx = tf.createSSLContext("TLS", engineProvider);
+        SSLEngine server = this.ctx.createSSLEngine();
+        SSLEngine client = this.ctx.createSSLEngine("www.example.com", 443);
+        server.setUseClientMode(false);
+        client.setUseClientMode(true);
+
+        /* Same protocols and cipher suites as client, needed to resume */
+        SSLParameters empty = client.getSSLParameters();
+        empty.setServerNames(new ArrayList<SNIServerName>());
+
+        assertEquals("", getClientHelloSNI(empty));
+        assertEquals(0,
+            tf.testConnection(server, client, null, null, "Hello"));
+        tf.CloseConnection(server, client, false);
+        assertEquals("www.example.com", getClientHelloSNI(empty));
     }
 
     /**
