@@ -1286,7 +1286,8 @@ public class WolfSSLEngineHelper {
                 }
             }
 
-            if (!sniSet && autoSNI) {
+            /* Don't use host name if application set an empty list */
+            if (!sniSet && autoSNI && names == null) {
                 if (this.peerAddr != null && this.jdkTlsTrustNameService) {
                     WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
                         () -> "setting SNI extension with " +
