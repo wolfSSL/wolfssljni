@@ -406,7 +406,7 @@ public class WolfSSLServerSocket extends SSLServerSocket {
          * ownership only transfers to the WolfSSLSocket on success. */
         try {
             WolfSSLSocket socket = new WolfSSLSocket(context, authStore,
-                params, clientMode, sock, true);
+                params, clientMode, sock);
             socket.setEnableSessionCreation(enableSessionCreation);
             wrapped = true;
             return socket;

@@ -528,6 +528,41 @@
     </Match>
 
     <!--
+        Each stream holds its lock while transfer() saves the error
+        and the caller reads it.
+    -->
+    <Match>
+        <Class name="com.wolfssl.provider.jsse.WolfSSLSocket"/>
+        <Method name="transfer"/>
+        <Or>
+            <Field name="readError"/>
+            <Field name="writeError"/>
+        </Or>
+        <Bug pattern="AT_STALE_THREAD_WRITE_OF_PRIMITIVE"/>
+    </Match>
+    <!--
+        WolfSSLSocket holds ioLock while running the receive callback
+        and while updating the input state in fillInput().
+    -->
+    <Match>
+        <Class name="com.wolfssl.provider.jsse.WolfSSLSocket$BufferedIO"/>
+        <Or>
+            <Field name="requested"/>
+            <Field name="recvError"/>
+        </Or>
+        <Bug pattern="AT_STALE_THREAD_WRITE_OF_PRIMITIVE"/>
+    </Match>
+    <!--
+        The rejection handler sets busy on the thread that calls
+        execute(). Only that thread reads it.
+    -->
+    <Match>
+        <Class name="com.wolfssl.provider.jsse.WolfSSLSocket$AlertFlushTask"/>
+        <Field name="busy"/>
+        <Bug pattern="AT_STALE_THREAD_WRITE_OF_PRIMITIVE"/>
+    </Match>
+
+    <!--
         RCN_REDUNDANT_NULLCHECK_OF_NONNULL_VALUE: Defensive null
         check on getSession() return value. The session could be
         null depending on engine state, keeping as defensive check.
@@ -552,17 +587,10 @@
     </Match>
 
     <!--
-        DCN_NULLPOINTER_EXCEPTION: Intentional catch of
-        NullPointerException. close() uses it to detect calls from
-        super() before object init. I/O callbacks catch it
-        defensively when socket/stream may be nulled by another
-        thread during close. InputStream wraps it in IOException.
+        DCN_NULLPOINTER_EXCEPTION: The send and receive callbacks
+        convert NullPointerException to WOLFSSL_CBIO_ERR_GENERAL.
+        WolfSSLInputStream.read() wraps it in IOException.
     -->
-    <Match>
-        <Class name="com.wolfssl.provider.jsse.WolfSSLSocket"/>
-        <Method name="close"/>
-        <Bug pattern="DCN_NULLPOINTER_EXCEPTION"/>
-    </Match>
     <Match>
         <Class name=
             "com.wolfssl.provider.jsse.WolfSSLSocket$SocketSendCallback"/>
@@ -644,19 +672,6 @@
         <Class name="com.wolfssl.WolfSSL"/>
         <Field name="devId"/>
         <Bug pattern="MS_CANNOT_BE_FINAL"/>
-    </Match>
-
-    <!--
-        ESync_EMPTY_SYNC: Empty synchronized block in close() is
-        intentional. Used to detect if close() is called from
-        super() constructor before WolfSSLSocket fields are
-        initialized. If handshakeLock is null (not yet init),
-        NPE is caught and TLS shutdown is skipped.
-    -->
-    <Match>
-        <Class name="com.wolfssl.provider.jsse.WolfSSLSocket"/>
-        <Method name="close"/>
-        <Bug pattern="ESync_EMPTY_SYNC"/>
     </Match>
 
     <!--

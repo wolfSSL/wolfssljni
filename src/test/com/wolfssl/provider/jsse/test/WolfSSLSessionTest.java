@@ -154,6 +154,8 @@ public class WolfSSLSessionTest {
         }
 
         session = client.getSession();
+        assertTrue(((WolfSSLImplementSSLSession)session)
+            .getStatusResponses().isEmpty());
         if (session.getCreationTime() <= 0) {
             fail("failed to get creation time");
         }
