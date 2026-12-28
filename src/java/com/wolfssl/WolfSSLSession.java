@@ -46,8 +46,8 @@ public class WolfSSLSession {
      * this.sslLock lock. */
     private long sslPtr;
 
-    private Object ioReadCtx;
-    private Object ioWriteCtx;
+    private volatile Object ioReadCtx;
+    private volatile Object ioWriteCtx;
     private Object genCookieCtx;
     private Object macEncryptCtx;
     private Object decryptVerifyCtx;
@@ -102,7 +102,7 @@ public class WolfSSLSession {
     private boolean sessionTicketsEnabled = false;
 
     /* is this context active, or has it been freed? */
-    private boolean active = false;
+    private volatile boolean active = false;
 
     /* lock around active state */
     private final Object stateLock = new Object();
@@ -601,6 +601,20 @@ public class WolfSSLSession {
                 throw new IllegalStateException(
                     "WolfSSLSession object has been freed");
             }
+        }
+    }
+
+    /**
+     * Verifies object is active without locking, for use in I/O callbacks.
+     *
+     * @throws IllegalStateException if object has been freed
+     */
+    private void confirmActiveWithoutLock()
+        throws IllegalStateException {
+
+        if (this.active == false) {
+            throw new IllegalStateException(
+                "WolfSSLSession object has been freed");
         }
     }
 
@@ -1360,6 +1374,10 @@ public class WolfSSLSession {
                 remaining -= ret;
             }
 
+        } catch (IllegalStateException e) {
+            /* Session freed, don't retry with localPtr below */
+            throw e;
+
         } catch (Exception e) {
 
             WolfSSLDebug.log(getClass(), WolfSSLDebug.Component.JNI,
@@ -1599,6 +1617,10 @@ public class WolfSSLSession {
             }
 
             err = getError(ret);
+
+        } catch (IllegalStateException e) {
+            /* Session freed, don't retry with localPtr below */
+            throw e;
 
         } catch (Exception e) {
 
@@ -4225,11 +4247,9 @@ public class WolfSSLSession {
     public Object getIOReadCtx()
         throws IllegalStateException {
 
-        confirmObjectIsActive();
+        confirmActiveWithoutLock();
 
-        synchronized (sslLock) {
-            return this.ioReadCtx;
-        }
+        return this.ioReadCtx;
     }
 
     /**
@@ -4274,11 +4294,9 @@ public class WolfSSLSession {
     public Object getIOWriteCtx()
         throws IllegalStateException {
 
-        confirmObjectIsActive();
+        confirmActiveWithoutLock();
 
-        synchronized (sslLock) {
-            return this.ioWriteCtx;
-        }
+        return this.ioWriteCtx;
     }
 
     /**
