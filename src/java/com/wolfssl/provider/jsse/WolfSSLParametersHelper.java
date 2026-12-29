@@ -287,8 +287,17 @@ public class WolfSSLParametersHelper
          *     get/setWantClientAuth()
          */
 
-        out.setCipherSuites(in.getCipherSuites());
-        out.setProtocols(in.getProtocols());
+        /* Per setSSLParameters() Javadoc, only apply if non-null */
+        if (in.getCipherSuites() != null) {
+            out.setCipherSuites(in.getCipherSuites());
+        }
+        else if (out.getCipherSuites() == null) {
+            /* Null after using PSK without suites, restore defaults */
+            out.restoreDefaultCipherSuites();
+        }
+        if (in.getProtocols() != null) {
+            out.setProtocols(in.getProtocols());
+        }
         out.setNeedClientAuth(in.getNeedClientAuth());
         if (!out.getNeedClientAuth()) {
             out.setWantClientAuth(in.getWantClientAuth());
@@ -361,7 +370,9 @@ public class WolfSSLParametersHelper
         */
 
         try {
-            out.setSNIMatchers(in.getSNIMatchers());
+            if (in.getSNIMatchers() != null) {
+                out.setSNIMatchers(in.getSNIMatchers());
+            }
         } catch (Exception e) {
             /* Not available, just ignore and continue */
         }
@@ -375,12 +386,11 @@ public class WolfSSLParametersHelper
         }
 
         /* Copy namedGroups and signatureSchemes unconditionally, including
-         * null. JDK contract for setSSLParameters() is full replacement.
-         * An incoming SSLParameters with no value set (null) reverts the
-         * session to provider defaults, so any previously imported
-         * restriction must be cleared rather than left in place. The helpers
-         * are no-ops when the host JDK lacks SSLParameters named-groups
-         * (JDK 20, JDK-8281236) or signature-schemes (JDK 19, JDK-8280494). */
+         * null. SSLParameters Javadoc says null means provider defaults for
+         * these, so any previously imported restriction must be cleared rather
+         * than left in place. The helpers are no-ops when the host JDK lacks
+         * SSLParameters named-groups (JDK 20, JDK-8281236) or
+         * signature-schemes (JDK 19, JDK-8280494). */
         setNamedGroupsOnParams(out, getNamedGroupsFromParams(in));
         setSignatureSchemesOnParams(out, getSignatureSchemesFromParams(in));
 
@@ -388,6 +398,14 @@ public class WolfSSLParametersHelper
          * that are not part of the standard SSLParameters API */
         if (in instanceof WolfSSLParameters) {
             WolfSSLParameters wolfIn = (WolfSSLParameters)in;
+            boolean usesPsk = (wolfIn.getPskClientCb() != null ||
+                wolfIn.getPskServerCb() != null);
+            /* PSK suites are not enabled by default, use native defaults if
+             * PSK is set and application did not choose cipher suites */
+            if (usesPsk && wolfIn.getCipherSuites() == null &&
+                out.hasDefaultCipherSuites()) {
+                out.setCipherSuites(null);
+            }
             out.setPskClientCb(wolfIn.getPskClientCb());
             out.setPskServerCb(wolfIn.getPskServerCb());
             out.setPskIdentityHint(wolfIn.getPskIdentityHint());

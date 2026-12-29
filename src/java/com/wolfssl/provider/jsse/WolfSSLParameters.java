@@ -24,6 +24,7 @@ import java.util.List;
 import javax.net.ssl.SNIMatcher;
 import javax.net.ssl.SSLParameters;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 
@@ -52,6 +53,7 @@ import com.wolfssl.WolfSSLPskServerCallback;
 public class WolfSSLParameters extends SSLParameters {
 
     private String[] cipherSuites;
+    private String[] defaultCipherSuites = null;
     private String[] protocols;
     private boolean wantClientAuth = false;
     private boolean needClientAuth = false;
@@ -96,6 +98,7 @@ public class WolfSSLParameters extends SSLParameters {
     protected synchronized WolfSSLParameters copy() {
         WolfSSLParameters cp = new WolfSSLParameters();
         cp.setCipherSuites(this.cipherSuites);
+        cp.defaultCipherSuites = this.defaultCipherSuites;
         cp.setProtocols(this.protocols);
         cp.wantClientAuth = this.wantClientAuth;
         cp.needClientAuth = this.needClientAuth;
@@ -161,6 +164,32 @@ public class WolfSSLParameters extends SSLParameters {
         else {
             this.cipherSuites = cipherSuites.clone();
         }
+    }
+
+    /**
+     * Set cipher suites enabled by default.
+     *
+     * @param cipherSuites default cipher suites
+     */
+    synchronized void setDefaultCipherSuites(String[] cipherSuites) {
+        setCipherSuites(cipherSuites);
+        this.defaultCipherSuites = getCipherSuites();
+    }
+
+    /**
+     * Set enabled cipher suites back to the default ones.
+     */
+    synchronized void restoreDefaultCipherSuites() {
+        setCipherSuites(this.defaultCipherSuites);
+    }
+
+    /**
+     * Check if enabled cipher suites are the default ones.
+     *
+     * @return true if same as default cipher suites, otherwise false
+     */
+    synchronized boolean hasDefaultCipherSuites() {
+        return Arrays.equals(this.cipherSuites, this.defaultCipherSuites);
     }
 
     @Override

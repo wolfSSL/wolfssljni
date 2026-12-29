@@ -181,7 +181,8 @@ public class WolfSSLContext extends SSLContextSpi {
             /* User is overriding cipher suites, set CTX list */
             this.setCtxCiphers(WolfSSLUtil.sanitizeSuites(ciphersIana, true));
         }
-        params.setCipherSuites(WolfSSLUtil.sanitizeSuites(ciphersIana, true));
+        params.setDefaultCipherSuites(
+            WolfSSLUtil.sanitizeSuites(ciphersIana, true));
 
         /* Auto-populate enabled protocols with supported ones. Protocols
          * which have been disabled via system property get filtered in

@@ -361,6 +361,83 @@ public class WolfSSLParametersPskTest {
         serverEngine.closeOutbound();
     }
 
+    /**
+     * PSK suites are not enabled by default, but must be used if PSK is set
+     * without cipher suites.
+     */
+    @Test
+    public void testPskEngineHandshakeNoCipherSuites() throws Exception {
+
+        SSLContext ctx = SSLContext.getInstance("TLSv1.2", engineProvider);
+        ctx.init(null, null, null);
+
+        SSLEngine serverEngine = ctx.createSSLEngine();
+        serverEngine.setUseClientMode(false);
+        /* Setting back default suites does not count as choosing suites */
+        serverEngine.setSSLParameters(serverEngine.getSSLParameters());
+        WolfSSLParameters serverParams = new WolfSSLParameters();
+        serverParams.setPskServerCb(testServerCb);
+        serverEngine.setSSLParameters(serverParams);
+
+        SSLEngine clientEngine = ctx.createSSLEngine("localhost", 0);
+        clientEngine.setUseClientMode(true);
+        WolfSSLParameters clientParams = new WolfSSLParameters();
+        clientParams.setPskClientCb(testClientCb);
+        clientEngine.setSSLParameters(clientParams);
+
+        doInMemoryHandshake(clientEngine, serverEngine);
+
+        assertTrue(clientEngine.getSession().getCipherSuite()
+            .contains("PSK"));
+
+        clientEngine.closeOutbound();
+        serverEngine.closeOutbound();
+    }
+
+    /**
+     * Cipher suites set earlier must be kept if PSK is set without any.
+     */
+    @Test
+    public void testPskKeepsEarlierCipherSuites() throws Exception {
+
+        String[] suites = new String[] {pskCipher};
+        WolfSSLParameters params = new WolfSSLParameters();
+        params.setPskServerCb(testServerCb);
+
+        SSLContext ctx = SSLContext.getInstance("TLSv1.2", engineProvider);
+        ctx.init(null, null, null);
+
+        SSLEngine engine = ctx.createSSLEngine();
+        engine.setEnabledCipherSuites(suites);
+        engine.setSSLParameters(params);
+        assertArrayEquals(suites, engine.getEnabledCipherSuites());
+
+        SSLServerSocket ss = (SSLServerSocket)ctx.getServerSocketFactory()
+            .createServerSocket();
+        ss.setEnabledCipherSuites(suites);
+        ss.setSSLParameters(params);
+        assertArrayEquals(suites, ss.getEnabledCipherSuites());
+        ss.close();
+    }
+
+    /**
+     * Default cipher suites must be restored when PSK is cleared.
+     */
+    @Test
+    public void testPskClearedRestoresDefaultCipherSuites() throws Exception {
+
+        SSLContext ctx = SSLContext.getInstance("TLSv1.2", engineProvider);
+        ctx.init(null, null, null);
+        SSLEngine engine = ctx.createSSLEngine();
+        String[] defaults = engine.getEnabledCipherSuites();
+
+        WolfSSLParameters params = new WolfSSLParameters();
+        params.setPskClientCb(testClientCb);
+        engine.setSSLParameters(params);
+        engine.setSSLParameters(new SSLParameters());
+        assertArrayEquals(defaults, engine.getEnabledCipherSuites());
+    }
+
     @Test
     public void testPskEngineHandshakeNoServerHint() throws Exception {
 

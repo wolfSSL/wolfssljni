@@ -4102,6 +4102,41 @@ public class WolfSSLEngineTest {
         assertNull(engine.getHandshakeApplicationProtocolSelector());
     }
 
+    /**
+     * Null protocols, cipher suites, and SNI matchers in SSLParameters keep
+     * the values set earlier.
+     */
+    @Test
+    public void testNullSSLParametersKeepEarlierValues() throws Exception {
+
+        this.ctx = tf.createSSLContext("TLS", engineProvider);
+        SSLEngine engine = this.ctx.createSSLEngine();
+        String[] protocols = engine.getEnabledProtocols();
+        String[] suites = engine.getEnabledCipherSuites();
+
+        /* Defaults are kept */
+        engine.setSSLParameters(new SSLParameters());
+        assertArrayEquals(protocols, engine.getEnabledProtocols());
+        assertArrayEquals(suites, engine.getEnabledCipherSuites());
+
+        /* Values set by application are kept */
+        protocols = new String[] { protocols[0] };
+        suites = new String[] { suites[0] };
+        SSLParameters params = new SSLParameters(suites, protocols);
+        params.setSNIMatchers(Arrays.asList(
+            SNIHostName.createSNIMatcher("www\\.example\\.com")));
+        engine.setSSLParameters(params);
+        engine.setSSLParameters(new SSLParameters());
+        assertArrayEquals(protocols, engine.getEnabledProtocols());
+        assertArrayEquals(suites, engine.getEnabledCipherSuites());
+        assertEquals(1, engine.getSSLParameters().getSNIMatchers().size());
+
+        /* Empty SNI matchers still remove earlier ones */
+        params.setSNIMatchers(new ArrayList<SNIMatcher>());
+        engine.setSSLParameters(params);
+        assertTrue(engine.getSSLParameters().getSNIMatchers().isEmpty());
+    }
+
     @Test
     public void testClearedAlpnSelectorRevertsToSSLParameters()
         throws Exception {
