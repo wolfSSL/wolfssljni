@@ -26,6 +26,7 @@ import java.math.BigInteger;
 import java.security.KeyFactory;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
+import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
 import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.RSAPublicKey;
@@ -38,6 +39,7 @@ import java.util.List;
 import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.Set;
 import java.net.Socket;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLSocket;
@@ -65,7 +67,7 @@ import java.security.cert.Certificate;
  */
 public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
 
-    private KeyStore store = null;
+    private final KeyStore store;
 
     /** Endpoint Identification Algorithm not supported */
     static final int HOSTNAME_TYPE_UNSUPPORTED = 0;
@@ -73,6 +75,16 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
     static final int HOSTNAME_TYPE_HTTPS = 1;
     /** X509ExtendedTrustManager hostname type LDAPS */
     static final int HOSTNAME_TYPE_LDAPS = 2;
+
+    /** True if native wolfSSL may have cached a peer CA cert signed with a
+     * disabled algorithm. Later connections could then use that cert. Starts
+     * as true if the verify callback cannot reject a CA cert before native
+     * wolfSSL caches it. */
+    private volatile boolean disabledCaCached =
+        !WolfSSL.verifyCbAllCertsEnabled();
+
+    /** Disabled signature algorithms at the last handshake */
+    private Set<String> lastDisabledSigAlgs = null;
 
     /**
      * Create new WolfSSLTrustX509 object
@@ -270,9 +282,11 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
             ret = cm.CertManagerLoadCABuffer(encodedRoot, encodedRoot.length,
                 WolfSSL.SSL_FILETYPE_ASN1);
             if (ret != WolfSSL.SSL_SUCCESS) {
-                cm.free();
-                throw new CertificateException(
-                    "Failed to load root CA DER into wolfSSL cert manager");
+                /* Native wolfSSL refuses some CA certs, such as expired ones */
+                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                    () -> "Failed to load potential root " + tmpI +
+                    ", skipping");
+                continue;
             }
 
             /* try to verify input cert */
@@ -316,6 +330,56 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
     }
 
     /**
+     * Check if one certificate issued another, by name and signature. If Java
+     * lacks the signature algorithm (ex: Ed25519 on Java 8), ask native
+     * wolfSSL.
+     *
+     * @param cert certificate to check
+     * @param issuer possible issuer of cert
+     *
+     * @return true if cert names issuer as its issuer and issuer signed it
+     */
+    private static boolean isIssuedBy(X509Certificate cert,
+        X509Certificate issuer) {
+
+        byte[] key = null;
+        WolfSSLCertificate wolfCert = null;
+        WolfSSLCertificate wolfIssuer = null;
+
+        if (!issuer.getSubjectX500Principal().equals(
+            cert.getIssuerX500Principal())) {
+            return false;
+        }
+
+        try {
+            cert.verify(issuer.getPublicKey());
+            return true;
+        } catch (NoSuchAlgorithmException e) {
+            /* Try native wolfSSL below */
+        } catch (Exception e) {
+            return false;
+        }
+
+        try {
+            /* Java may change the encoding of a key type it does not know */
+            wolfIssuer = new WolfSSLCertificate(issuer.getEncoded());
+            key = wolfIssuer.getPubkey();
+            wolfCert = new WolfSSLCertificate(cert.getEncoded());
+            return wolfCert.verify(key, key.length);
+        } catch (CertificateException | WolfSSLException |
+                 RuntimeException e) {
+            return false;
+        } finally {
+            if (wolfCert != null) {
+                wolfCert.free();
+            }
+            if (wolfIssuer != null) {
+                wolfIssuer.free();
+            }
+        }
+    }
+
+    /**
      * Find the actual issuer of a certificate from the KeyStore by checking
      * both subject DN match and signature verification. This handles the case
      * where multiple CA certificates share the same subject DN (e.g.,
@@ -323,19 +387,16 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
      *
      * @param cert Certificate whose issuer we want to find
      * @param ks KeyStore containing trusted CA certificates
+     * @param currentOnly true to ignore CA certificates outside their validity
+     *        period
      *
      * @return The CA certificate that actually signed cert, or null if not
      *         found
      */
     private X509Certificate findIssuerBySignature(X509Certificate cert,
-        KeyStore ks) {
+        KeyStore ks, boolean currentOnly) {
 
         if (cert == null || ks == null) {
-            return null;
-        }
-
-        X500Principal issuerDN = cert.getIssuerX500Principal();
-        if (issuerDN == null) {
             return null;
         }
 
@@ -368,18 +429,11 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
                     continue;
                 }
 
-                /* Check subject DN matches cert's issuer DN */
-                if (!candidate.getSubjectX500Principal().equals(issuerDN)) {
-                    continue;
-                }
-
                 /* Verify the signature to confirm this is the actual issuer,
                  * not just a CA with the same subject DN */
-                try {
-                    cert.verify(candidate.getPublicKey());
+                if (isIssuedBy(cert, candidate) &&
+                    (!currentOnly || isCurrent(candidate))) {
                     return candidate;
-                } catch (Exception e) {
-                    /* Signature didn't match, try next candidate */
                 }
             }
         } catch (KeyStoreException e) {
@@ -395,8 +449,8 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
      * Check whether a certificate is a trust anchor loaded by this
      * TrustManager (present in this.store and either a CA cert or allowed via
      * trustPeerCertEnabled(), matching CertManagerLoadCAKeyStore()). Per
-     * java.security, jdk.tls.disabledAlgorithms restrictions do not apply to
-     * trust anchors.
+     * java.security, jdk.tls.disabledAlgorithms and
+     * jdk.certpath.disabledAlgorithms do not restrict trust anchors.
      *
      * @param cert certificate to check
      *
@@ -523,6 +577,202 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
     }
 
     /**
+     * Return the disabled algorithm that a certificate's signature uses. Exempt
+     * trust anchors in this TrustManager's KeyStore.
+     *
+     * @param cert certificate to check
+     * @param disabled names from WolfSSLUtil.getDisabledCertSigAlgorithms()
+     *
+     * @return disabled algorithm name, or null if allowed
+     */
+    private String getDisabledSigAlg(X509Certificate cert,
+        Set<String> disabled) {
+
+        String sigAlg =
+            WolfSSLUtil.getDisabledCertSigAlgorithm(cert, disabled);
+
+        if (sigAlg != null && isTrustAnchor(cert)) {
+            return null;
+        }
+
+        return sigAlg;
+    }
+
+    /**
+     * Check if native verification of a peer chain may depend on a disabled
+     * signature algorithm, which native wolfSSL accepts.
+     *
+     * The signature may be on a certificate in this chain or on a CA cert that
+     * native wolfSSL cached from an earlier one. A match does not invalidate
+     * the chain: another path may reach a trust anchor.
+     *
+     * @param certs peer certificate chain, peer certificate first
+     *
+     * @return true if native verification may depend on a disabled algorithm
+     */
+    boolean mayUseDisabledSigAlg(X509Certificate[] certs) {
+
+        Set<String> disabled = null;
+
+        synchronized (this) {
+            disabled = WolfSSLUtil.getDisabledCertSigAlgorithms();
+
+            /* Native wolfSSL may have cached a CA cert before its algorithm
+             * was disabled */
+            if (this.lastDisabledSigAlgs != null &&
+                !this.lastDisabledSigAlgs.containsAll(disabled)) {
+                this.disabledCaCached = true;
+            }
+            this.lastDisabledSigAlgs = disabled;
+        }
+
+        if (disabled.isEmpty()) {
+            return false;
+        }
+
+        if (this.disabledCaCached) {
+            return true;
+        }
+
+        for (X509Certificate cert : certs) {
+            if (getDisabledSigAlg(cert, disabled) != null) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Make this TrustManager verify every later peer chain, even one that
+     * native wolfSSL accepts.
+     *
+     * Call this before accepting a chain for which mayUseDisabledSigAlg()
+     * returns true. Native wolfSSL caches and trusts the CA certificates in an
+     * accepted chain. If one was signed with a disabled algorithm, native
+     * wolfSSL could use it to accept a later chain.
+     */
+    void setDisabledCaCached() {
+        this.disabledCaCached = true;
+    }
+
+    /**
+     * Check if a certificate may sign others. A CA cert may, unless its
+     * keyUsage lacks keyCertSign. Any trust anchor may if trusted peer certs
+     * are enabled.
+     *
+     * @param cert certificate to check
+     *
+     * @return true if cert may sign certificates
+     */
+    private boolean mayIssueCerts(X509Certificate cert) {
+
+        /* null if the cert has no keyUsage. Index 5 is keyCertSign. */
+        boolean[] keyUsage = cert.getKeyUsage();
+
+        /* getBasicConstraints() returns -1 unless cA=true */
+        if (cert.getBasicConstraints() >= 0 &&
+            (keyUsage == null || (keyUsage.length > 5 && keyUsage[5]))) {
+            return true;
+        }
+
+        return WolfSSL.trustPeerCertEnabled() && isTrustAnchor(cert);
+    }
+
+    /**
+     * Check if a certificate is in its validity period.
+     *
+     * @param cert certificate to check
+     *
+     * @return true if cert is valid now, false if expired or not yet valid
+     */
+    private boolean isCurrent(X509Certificate cert) {
+
+        try {
+            cert.checkValidity();
+            return true;
+        } catch (CertificateException e) {
+            WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                () -> "Cert outside its validity period: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Extend a path to a trust anchor. Each added certificate issued the one
+     * before it.
+     *
+     * @param path certificates so far, peer certificate first. Extended on
+     *        success, otherwise unchanged.
+     * @param unused possible issuers not yet tried. Try each once: the path so
+     *        far does not affect whether it leads to a trust anchor.
+     *
+     * @return true if path leads to a trust anchor in the KeyStore
+     */
+    private boolean extendToTrustAnchor(List<X509Certificate> path,
+        List<X509Certificate> unused) {
+
+        X509Certificate cert = path.get(path.size() - 1);
+
+        /* Try peer certificates first, to return as many as possible */
+        for (X509Certificate ca : new ArrayList<X509Certificate>(unused)) {
+            if (unused.contains(ca) && isIssuedBy(cert, ca)) {
+                unused.remove(ca);
+                path.add(ca);
+                if (extendToTrustAnchor(path, unused)) {
+                    return true;
+                }
+                path.remove(path.size() - 1);
+            }
+        }
+
+        if (isTrustAnchor(cert)) {
+            return true;
+        }
+
+        return (findIssuerBySignature(cert, this.store, true) != null);
+    }
+
+    /**
+     * Sort the peer chain, preferring a path that leads to a trust anchor.
+     *
+     * A peer may send several certificates with one CA name, but
+     * sortCertChainBySubjectIssuer() follows only the first. If it omits any
+     * certificates, look for such a path among CA certificates that are in
+     * their validity period and may sign others.
+     *
+     * @param certs peer certificate chain, peer certificate first
+     *
+     * @return certificates sorted from peer to last intermediate
+     * @throws CertificateException if sorting fails
+     */
+    private X509Certificate[] findPeerPath(List<X509Certificate> certs)
+        throws CertificateException {
+
+        List<X509Certificate> path = new ArrayList<X509Certificate>();
+        List<X509Certificate> unused = new ArrayList<X509Certificate>();
+        X509Certificate[] sorted = sortCertChainBySubjectIssuer(
+            certs.toArray(new X509Certificate[0]));
+
+        if (sorted.length == certs.size()) {
+            return sorted;
+        }
+
+        path.add(certs.get(0));
+        for (X509Certificate cert : certs.subList(1, certs.size())) {
+            if (isCurrent(cert) && mayIssueCerts(cert)) {
+                unused.add(cert);
+            }
+        }
+
+        if (extendToTrustAnchor(path, unused)) {
+            return path.toArray(new X509Certificate[0]);
+        }
+
+        return sorted;
+    }
+
+    /**
      * Verify cert chain using WolfSSLCertManager.
      * Do all loading and verification in one function to avoid holding native
      * resources at the object/class level.
@@ -547,12 +797,16 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
 
         X509Certificate rootCA = null;
         List<X509Certificate> fullChain = null;
-        CertificateException skippedKeySizeEx = null;
-        X509Certificate skippedKeySizeCert = null;
+        List<X509Certificate> allowedCerts = null;
+        Set<String> disabledSigAlgs = null;
+        CertificateException skippedEx = null;
+        X509Certificate skippedCert = null;
+        String skippedReason = null;
 
         if (certs == null || certs.length == 0 ||
             type == null || type.length() == 0) {
-            throw new CertificateException();
+            throw new CertificateException("Peer certificates missing or " +
+                "unreadable, or auth type missing");
         }
 
         /* Read key size limits from jdk.tls.disabledAlgorithms. Applies to
@@ -566,6 +820,44 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
             throw new CertificateException(
                 "Failed to read key size limits from " +
                 "jdk.tls.disabledAlgorithms", e);
+        }
+
+        /* Reject a peer cert that has a disabled signature algorithm or a key
+         * below the minimum size. Drop such CA certs before sorting, so the
+         * path can use another cert for the same CA. Keep non-CA certs, which
+         * the loop below rejects as issuers. */
+        disabledSigAlgs = WolfSSLUtil.getDisabledCertSigAlgorithms();
+        allowedCerts = new ArrayList<X509Certificate>();
+        for (X509Certificate cert : certs) {
+            String reason = "signature algorithm";
+            try {
+                if (cert == certs[0] || cert.getBasicConstraints() >= 0) {
+                    String sigAlg = getDisabledSigAlg(cert, disabledSigAlgs);
+                    if (sigAlg != null) {
+                        throw new CertificateException(
+                            "Certificate signature algorithm disabled by " +
+                            "jdk.certpath.disabledAlgorithms or " +
+                            "jdk.tls.disabledAlgorithms: " + sigAlg + " (" +
+                            cert.getSubjectX500Principal() + ")");
+                    }
+                    reason = "key size";
+                    checkCertKeySize(cert, minRsaBits, minEccBits);
+                }
+                allowedCerts.add(cert);
+
+            } catch (CertificateException e) {
+                if (cert == certs[0]) {
+                    throw e;
+                }
+                /* Prefer to report the CA that signed the peer cert */
+                if (skippedEx == null || isIssuedBy(certs[0], cert)) {
+                    skippedEx = e;
+                    skippedCert = cert;
+                    skippedReason = reason;
+                }
+                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                    () -> "Skipping intermediate CA: " + e.getMessage());
+            }
         }
 
         /* create new WolfSSLCertManager */
@@ -591,7 +883,7 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
 
             /* Sort cert chain in order from peer to last intermedate. We
              * assume cert chain starts with peer certificate (certs[0]). */
-            sortedCerts = sortCertChainBySubjectIssuer(certs);
+            sortedCerts = findPeerPath(allowedCerts);
 
             /* If requested to return full chain, initialize new list and add
              * peer cert first. Intermediate and root CAs added as verified. */
@@ -636,7 +928,7 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
                      * share the same subject DN but have different keys. */
                     if (sortedCerts[tmpI].getBasicConstraints() != -1) {
                         X509Certificate issuer = findIssuerBySignature(
-                            sortedCerts[tmpI], this.store);
+                            sortedCerts[tmpI], this.store, false);
                         if (issuer != null) {
                             /* Found the actual issuer, load it and retry */
                             WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
@@ -674,38 +966,10 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
                     }
                 }
 
-                /* Only load chain certs that may sign certs, or KeyStore
-                 * entries when peer certs are trusted. getBasicConstraints()
-                 * returns -1 unless the cert has basicConstraints cA=true.
-                 * getKeyUsage() is null when the extension is absent, and
-                 * index 5 is the keyCertSign bit */
-                boolean[] keyUsage = sortedCerts[tmpI].getKeyUsage();
-                boolean mayIssue =
-                    (sortedCerts[tmpI].getBasicConstraints() >= 0) &&
-                    (keyUsage == null || (keyUsage.length > 5 && keyUsage[5]));
-
-                if (!mayIssue && WolfSSL.trustPeerCertEnabled()) {
-                    mayIssue = isTrustAnchor(sortedCerts[tmpI]);
-                }
-                if (!mayIssue) {
+                /* Only load chain certs that may sign certs */
+                if (!mayIssueCerts(sortedCerts[tmpI])) {
                     throw new CertificateException("Intermediate chain cert " +
                         "is not a CA, not allowed to sign certificates");
-                }
-
-                /* Enforce minimum key size on intermediate before trusting.
-                 * Non-CA chain certs were already rejected or exempted as
-                 * KeyStore trust anchors by the mayIssue check above. */
-                try {
-                    checkCertKeySize(sortedCerts[tmpI], minRsaBits, minEccBits);
-                } catch (CertificateException e) {
-                    if (skippedKeySizeEx == null) {
-                        skippedKeySizeEx = e;
-                        skippedKeySizeCert = sortedCerts[tmpI];
-                    }
-                    WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
-                        () -> "Skipping intermediate CA due to key size " +
-                        "limit: " + e.getMessage());
-                    continue;
                 }
 
                 /* Load chain cert as trusted CA */
@@ -735,8 +999,6 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
                 () -> "Verifying peer certificate: " +
                 sortedCerts[0].getSubjectX500Principal().getName());
 
-            checkCertKeySize(sortedCerts[0], minRsaBits, minEccBits);
-
             byte[] peer = sortedCerts[0].getEncoded();
             if (peer == null) {
                 throw new CertificateException(
@@ -750,7 +1012,7 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
                  * for cross-signed certs. Find correct one by signature,
                  * reload it, and retry. */
                 X509Certificate issuer = findIssuerBySignature(
-                    sortedCerts[0], this.store);
+                    sortedCerts[0], this.store, false);
                 if (issuer != null) {
                     WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
                         () -> "Found issuer by signature for peer: " +
@@ -769,30 +1031,16 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
                 if (ret != WolfSSL.SSL_SUCCESS) {
                     WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
                         () -> "Failed to verify peer certificate");
-                    if (skippedKeySizeEx != null) {
-                        boolean isDirectIssuer = false;
-                        if (skippedKeySizeCert.getSubjectX500Principal().equals(
-                            sortedCerts[0].getIssuerX500Principal())) {
-                            try {
-                                sortedCerts[0].verify(
-                                    skippedKeySizeCert.getPublicKey());
-                                isDirectIssuer = true;
-                            } catch (Exception e) {
-                                /* Skipped cert did not sign peer, fall back
-                                 * to neutral note message below */
-                            }
-                        }
-                        if (isDirectIssuer) {
+                    if (skippedEx != null) {
+                        if (isIssuedBy(sortedCerts[0], skippedCert)) {
                             throw new CertificateException(
                                 "Failed to verify peer certificate: " +
-                                skippedKeySizeEx.getMessage(),
-                                skippedKeySizeEx);
+                                skippedEx.getMessage(), skippedEx);
                         }
                         throw new CertificateException(
                             "Failed to verify peer certificate (note: " +
-                            "intermediate CA skipped due to key size: " +
-                            skippedKeySizeEx.getMessage() + ")",
-                            skippedKeySizeEx);
+                            "intermediate CA skipped due to " + skippedReason +
+                            ": " + skippedEx.getMessage() + ")", skippedEx);
                     }
                     throw new CertificateException(
                         "Failed to verify peer certificate");
@@ -1542,13 +1790,6 @@ public final class WolfSSLTrustX509 extends X509ExtendedTrustManager {
         } catch (KeyStoreException ex) {
             return new X509Certificate[0];
         }
-    }
-
-    @SuppressWarnings({"deprecation", "removal"})
-    @Override
-    protected void finalize() throws Throwable {
-        this.store = null;
-        super.finalize();
     }
 }
 

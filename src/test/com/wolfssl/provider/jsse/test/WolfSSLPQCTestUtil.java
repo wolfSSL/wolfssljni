@@ -424,7 +424,7 @@ class WolfSSLPQCTestUtil {
      * issuer query. Callers create a new instance per test fixture, so there's
      * no ambiguity to resolve.
      */
-    private static final class SinglePemKeyManager implements X509KeyManager {
+    static final class SinglePemKeyManager implements X509KeyManager {
 
         private final String alias;
         private final X509Certificate[] chain;

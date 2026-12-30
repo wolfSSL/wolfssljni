@@ -955,6 +955,14 @@ JNIEXPORT jboolean JNICALL Java_com_wolfssl_WolfSSL_trustPeerCertEnabled
 
 /*
  * Class:     com_wolfssl_WolfSSL
+ * Method:    verifyCbAllCertsEnabled
+ * Signature: ()Z
+ */
+JNIEXPORT jboolean JNICALL Java_com_wolfssl_WolfSSL_verifyCbAllCertsEnabled
+  (JNIEnv *, jclass);
+
+/*
+ * Class:     com_wolfssl_WolfSSL
  * Method:    sessionCertsEnabled
  * Signature: ()Z
  */

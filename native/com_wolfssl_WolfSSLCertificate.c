@@ -1605,6 +1605,26 @@ JNIEXPORT jstring JNICALL Java_com_wolfssl_WolfSSLCertificate_X509_1get_1signatu
             return (*jenv)->NewStringUTF(jenv, "SHA512withRSA");
         case CTC_SHA512wECDSA:
             return (*jenv)->NewStringUTF(jenv, "SHA512withECDSA");
+#if LIBWOLFSSL_VERSION_HEX >= 0x04008000
+        case CTC_SHA256wDSA:
+            return (*jenv)->NewStringUTF(jenv, "SHA256withDSA");
+        case CTC_SHA3_224wRSA:
+            return (*jenv)->NewStringUTF(jenv, "SHA3-224withRSA");
+        case CTC_SHA3_224wECDSA:
+            return (*jenv)->NewStringUTF(jenv, "SHA3-224withECDSA");
+        case CTC_SHA3_256wRSA:
+            return (*jenv)->NewStringUTF(jenv, "SHA3-256withRSA");
+        case CTC_SHA3_256wECDSA:
+            return (*jenv)->NewStringUTF(jenv, "SHA3-256withECDSA");
+        case CTC_SHA3_384wRSA:
+            return (*jenv)->NewStringUTF(jenv, "SHA3-384withRSA");
+        case CTC_SHA3_384wECDSA:
+            return (*jenv)->NewStringUTF(jenv, "SHA3-384withECDSA");
+        case CTC_SHA3_512wRSA:
+            return (*jenv)->NewStringUTF(jenv, "SHA3-512withRSA");
+        case CTC_SHA3_512wECDSA:
+            return (*jenv)->NewStringUTF(jenv, "SHA3-512withECDSA");
+#endif
         case CTC_ED25519:
             return (*jenv)->NewStringUTF(jenv, "ED25519");
         case CTC_RSASSAPSS:

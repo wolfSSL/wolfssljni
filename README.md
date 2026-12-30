@@ -553,6 +553,7 @@ Support is included for the following pre-existing Java Security properties.
 | --- | --- | --- | --- |
 | keystore.type | JKS | String | Specifies the default KeyStore type |
 | jdk.tls.disabledAlgorithms | | String | Disables algorithms, TLS protocol versions, and key lengths |
+| jdk.certpath.disabledAlgorithms | JDK `java.security` | String | Disables certificate signature algorithms |
 
 **keystore.type (String)** - Specifies the default KeyStore type. This defaults
 to JKS, but could be set to something else if desired.
@@ -560,11 +561,25 @@ to JKS, but could be set to something else if desired.
 **jdk.tls.disabledAlgorithms (String)** - Can be used to disable algorithms,
 TLS protocol versions, and key lengths, among other things. This should be a
 comma-delimited String. wolfJSSE includes partial support for this property,
-with supported items including disabling SSL/TLS protocol versions and setting
-minimum RSA/ECC/DH key sizes. An example of potential use:
+with supported items including disabling SSL/TLS protocol versions, setting
+minimum RSA/ECC/DH key sizes, and disabling certificate signature algorithms
+(see `jdk.certpath.disabledAlgorithms` below). An example of potential use:
 
 ```
 jdk.tls.disabledAlgorithms=SSLv3, TLSv1.1, DH keySize < 1024, EC keySize < 224, RSA keySize < 1024
+```
+
+**jdk.certpath.disabledAlgorithms (String)** - Comma-delimited list of signature
+algorithms to disable in peer certificate chains. The wolfJSSE
+`X509TrustManager` rejects a chain that needs a certificate signed with a
+disabled algorithm. CA certificates in the trust store are exempt. An entry may
+name a signature algorithm (`SHA1withRSA`), one part of it (`SHA1`), or the
+signer's key type (`EC`). wolfJSSE ignores entries with conditions (`keySize`,
+`jdkCA`, `denyAfter`, `usage`) and does not check the type of key a certificate
+holds. Example:
+
+```
+jdk.certpath.disabledAlgorithms=MD2, MD5, SHA1
 ```
 
 #### wolfSSL JNI/JSSE Specific Security Properties

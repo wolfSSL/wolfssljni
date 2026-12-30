@@ -36,7 +36,8 @@ public class WolfSSLX509StoreCtx {
     /* lock around native WOLFSSL_X509_STORE_CTX pointer use */
     private final Object ctxLock = new Object();
 
-    static native byte[][] X509_STORE_CTX_getDerCerts(long ctxPtr);
+    static native byte[][] X509_STORE_CTX_getDerCerts(long ctxPtr)
+        throws WolfSSLException;
 
     /**
      * Create new WolfSSLX509StoreCtx object
@@ -82,8 +83,8 @@ public class WolfSSLX509StoreCtx {
      * The certificate chain is returned in order of peer to root, with peer
      * first, then any intermediates, then root last (if present).
      *
-     * @return array of certificates
-     * @throws WolfSSLException on error
+     * @return array of certificates, or null if the peer sent none
+     * @throws WolfSSLException if a certificate cannot be read
      * @throws IllegalStateException if object has been freed
      */
     public WolfSSLCertificate[] getCerts()

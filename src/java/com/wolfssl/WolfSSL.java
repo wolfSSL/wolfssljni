@@ -1287,6 +1287,17 @@ public class WolfSSL {
     public static native boolean trustPeerCertEnabled();
 
     /**
+     * Tests if native wolfSSL has been compiled with
+     * WOLFSSL_VERIFY_CB_ALL_CERTS. If defined, wolfSSL calls the verify
+     * callback for every certificate in the peer chain, not only the peer's
+     * own.
+     *
+     * @return true if enabled, otherwise false if WOLFSSL_VERIFY_CB_ALL_CERTS
+     *         has not been defined.
+     */
+    public static native boolean verifyCbAllCertsEnabled();
+
+    /**
      * Tests if native wolfSSL has been compiled with SESSION_CERTS.
      * If defined, wolfSSL stores the cert chain sent by the peer, allowing
      * full chain to be returned from

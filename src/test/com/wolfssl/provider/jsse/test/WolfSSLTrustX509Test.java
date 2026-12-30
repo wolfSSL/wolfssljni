@@ -27,9 +27,14 @@ import com.wolfssl.WolfSSLCertManager;
 import com.wolfssl.provider.jsse.WolfSSLProvider;
 import com.wolfssl.test.WolfSSLCertManagerTest;
 import com.wolfssl.provider.jsse.WolfSSLTrustX509;
+import com.wolfssl.provider.jsse.WolfSSLX509;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.List;
+import java.util.Arrays;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.BufferedInputStream;
@@ -39,14 +44,19 @@ import java.io.InputStream;
 import java.io.StringWriter;
 import java.io.PrintWriter;
 import java.nio.file.Files;
+import java.time.Duration;
 import java.time.Instant;
 import java.math.BigInteger;
+import java.security.AlgorithmParameters;
 import java.security.InvalidKeyException;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
 import java.security.NoSuchProviderException;
 import java.security.Principal;
+import java.security.PrivateKey;
 import java.security.Provider;
 import java.security.PublicKey;
 import java.security.Security;
@@ -55,6 +65,8 @@ import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.ECParameterSpec;
 import java.security.spec.ECPoint;
+import java.security.spec.MGF1ParameterSpec;
+import java.security.spec.PSSParameterSpec;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateEncodingException;
 import java.security.cert.CertificateExpiredException;
@@ -5775,6 +5787,970 @@ public class WolfSSLTrustX509Test {
         }
     }
 
+    /* Security properties that disable cert signature algorithms */
+    private static final String CERTPATH_DISABLED =
+        "jdk.certpath.disabledAlgorithms";
+    private static final String TLS_DISABLED = "jdk.tls.disabledAlgorithms";
+
+    /* CA cert with a duplicate extension. Native wolfSSL can read, not Java */
+    private static final String DUPLICATE_EXT_CERT =
+        "MIIBQTCB6KADAgECAgEBMAoGCCqGSM49BAMCMA4xDDAKBgNVBAMMA0R1cDAgFw0y" +
+        "NjAxMDEwNzAwMDBaGA8yMTI2MDEwMTA3MDAwMFowDjEMMAoGA1UEAwwDRHVwMFkw" +
+        "EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEjNImgFvVALDeZnfpz6eIxbmb31xqlrpi" +
+        "SbhhlA8MAiFiHHR4B4tiO4229T1zw6YahChDIdIumHoaYtDeCJody6M1MDMwDwYD" +
+        "VR0TAQH/BAUwAwEB/zAPBgkrBgEEAYaNHwEEAgUAMA8GCSsGAQQBho0fAQQCBQAw" +
+        "CgYIKoZIzj0EAwIDSAAwRQIhAIghuSbHUtsECzqApXmRryOKp5U640TsDlUXKcQ5" +
+        "EG69AiBZkpI2VKciiXSp5sqnPsycEZr82MX7x6I0+WLQdDPGXg==";
+
+    /* Certs named by signature digest. Tests disable SHA256 and allow SHA384,
+     * since native wolfSSL may lack SHA1 and MD5 in some builds. */
+    private static class SigAlgCerts {
+        KeyStore.PrivateKeyEntry ca256;
+        KeyStore.PrivateKeyEntry leaf256;
+        KeyStore.PrivateKeyEntry leaf384;
+        /* One CA name and key. ca256 signed the first two and an untrusted CA
+         * the third. The last is self-signed. */
+        KeyStore.PrivateKeyEntry inter256;
+        KeyStore.PrivateKeyEntry inter384;
+        KeyStore.PrivateKeyEntry interUntrusted384;
+        KeyStore.PrivateKeyEntry interRoot384;
+        /* Same CA name, different key */
+        KeyStore.PrivateKeyEntry interRekeyed384;
+        /* Leaf signed with the shared intermediate key */
+        KeyStore.PrivateKeyEntry interLeaf384;
+        /* inter256 signed sub384, which signed subLeaf384 */
+        KeyStore.PrivateKeyEntry sub384;
+        KeyStore.PrivateKeyEntry subLeaf384;
+        /* CA that signed none of the others */
+        KeyStore.PrivateKeyEntry stray256;
+
+        SigAlgCerts() throws Exception {
+            Assume.assumeTrue(WolfSSL.RsaEnabled() &&
+                WolfSSL.Sha256Enabled() && WolfSSL.Sha384Enabled());
+
+            String usage = "keyCertSign,cRLSign";
+            KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+            kpg.initialize(2048);
+            KeyPair leafKey = kpg.generateKeyPair();
+            KeyPair interKey = kpg.generateKeyPair();
+
+            ca256 = tf.generateCert("SigAlg CA", true, null, usage,
+                kpg.generateKeyPair(), "SHA256");
+            leaf256 = tf.generateCert("localhost", false, ca256, null,
+                leafKey, "SHA256");
+            leaf384 = tf.generateCert("localhost", false, ca256, null,
+                leafKey, "SHA384");
+            inter256 = tf.generateCert("SigAlg Inter", true, ca256, usage,
+                interKey, "SHA256");
+            inter384 = tf.generateCert("SigAlg Inter", true, ca256, usage,
+                interKey, "SHA384");
+            interUntrusted384 = tf.generateCert("SigAlg Inter", true,
+                tf.generateCert("Untrusted CA", true, null, usage,
+                    kpg.generateKeyPair(), "SHA384"),
+                usage, interKey, "SHA384");
+            interRekeyed384 = tf.generateCert("SigAlg Inter", true, ca256,
+                usage, kpg.generateKeyPair(), "SHA384");
+            interRoot384 = tf.generateCert("SigAlg Inter", true, null, usage,
+                interKey, "SHA384");
+            interLeaf384 = tf.generateCert("localhost", false, inter256, null,
+                leafKey, "SHA384");
+            sub384 = tf.generateCert("SigAlg Sub", true, inter256, usage,
+                kpg.generateKeyPair(), "SHA384");
+            subLeaf384 = tf.generateCert("localhost", false, sub384, null,
+                leafKey, "SHA384");
+            stray256 = tf.generateCert("Stray CA", true, null, usage,
+                kpg.generateKeyPair(), "SHA256");
+        }
+    }
+
+    /* Return the entries' certificates in order */
+    private static X509Certificate[] chainOf(
+        KeyStore.PrivateKeyEntry... entries) {
+
+        X509Certificate[] chain = new X509Certificate[entries.length];
+        for (int i = 0; i < entries.length; i++) {
+            chain[i] = (X509Certificate)entries[i].getCertificate();
+        }
+        return chain;
+    }
+
+    /* Create a TrustManager that trusts the given entries */
+    private WolfSSLTrustX509 trustManagerFor(
+        KeyStore.PrivateKeyEntry... entries) throws Exception {
+
+        KeyStore ks = KeyStore.getInstance(tf.keyStoreType);
+        ks.load(null, null);
+        for (int i = 0; i < entries.length; i++) {
+            ks.setCertificateEntry("ca" + i, entries[i].getCertificate());
+        }
+        return (WolfSSLTrustX509)tf.createTrustManager(
+            "SunX509", ks, provider)[0];
+    }
+
+    /* Set both properties */
+    private static void setDisabled(String certpath, String tls) {
+        Security.setProperty(CERTPATH_DISABLED, certpath);
+        Security.setProperty(TLS_DISABLED, tls);
+    }
+
+    private interface TestBody {
+        void run() throws Exception;
+    }
+
+    /* Run a test that sets the properties, then restore them */
+    private static void restoringDisabled(TestBody body) throws Exception {
+
+        synchronized (WolfSSLTestFactory.jdkTlsDisabledAlgorithmsLock) {
+            String certpath = Security.getProperty(CERTPATH_DISABLED);
+            String tls = Security.getProperty(TLS_DISABLED);
+            try {
+                body.run();
+            } finally {
+                setDisabled(certpath != null ? certpath : "",
+                    tls != null ? tls : "");
+            }
+        }
+    }
+
+    /* Assert that tm rejects the chain for a disabled signature algorithm */
+    private static void assertSigAlgRejected(WolfSSLTrustX509 tm,
+        String expected, X509Certificate... chain) {
+
+        for (boolean isServer : new boolean[] { true, false }) {
+            try {
+                if (isServer) {
+                    tm.checkServerTrusted(chain, "RSA");
+                } else {
+                    tm.checkClientTrusted(chain, "RSA");
+                }
+                fail("Accepted disabled algorithm: " + expected);
+            } catch (CertificateException e) {
+                assertTrue("Unexpected message: " + e.getMessage(),
+                    e.getMessage().contains("signature algorithm disabled") &&
+                    e.getMessage().contains(expected));
+            }
+        }
+    }
+
+    /**
+     * Verify that WolfSSLTrustX509 rejects leaf and intermediate certs signed
+     * with an algorithm disabled by jdk.certpath.disabledAlgorithms or
+     * jdk.tls.disabledAlgorithms, but exempts trust anchors and ignores certs
+     * outside the path.
+     */
+    @Test
+    public void testDisabledSignatureAlgorithms() throws Exception {
+
+        SigAlgCerts c = new SigAlgCerts();
+        WolfSSLTrustX509 tm = trustManagerFor(c.ca256);
+
+        restoringDisabled(() -> {
+            /* Digest, full name, and alternate spellings in either
+             * property */
+            for (String name : new String[] { "SHA256", "SHA-256",
+                "sha256", "SHA256withRSA", "MD5, SHA256 , DSA",
+                "\"MD5, SHA256\"" }) {
+                setDisabled(name, "");
+                assertSigAlgRejected(tm, "SHA256", chainOf(c.leaf256));
+                setDisabled("", name);
+                assertSigAlgRejected(tm, "SHA256", chainOf(c.leaf256));
+            }
+            setDisabled("RSA", "");
+            assertSigAlgRejected(tm, "RSA", chainOf(c.leaf384));
+
+            /* Allowed: other algorithms, partial matches, and entries
+             * with conditions */
+            for (String name : new String[] { "", "SHA384", "SHA2",
+                "SHA256withECDSA", "SHA256 jdkCA & usage TLSServer",
+                "SHA256 denyAfter 2019-01-01", "RSA keySize < 1024",
+                "include jdk.disabled.namedCurves" }) {
+                setDisabled(name, name);
+                tm.checkServerTrusted(chainOf(c.leaf256), "RSA");
+                tm.checkClientTrusted(chainOf(c.leaf256), "RSA");
+            }
+            tm.checkServerTrusted(
+                chainOf(c.subLeaf384, c.sub384, c.inter256), "RSA");
+
+            setDisabled("SHA256", "");
+
+            /* SHA256 trust anchor is exempt, even if the peer sends it */
+            tm.checkServerTrusted(chainOf(c.ca256), "RSA");
+            tm.checkServerTrusted(chainOf(c.leaf384), "RSA");
+            tm.checkServerTrusted(chainOf(c.leaf384, c.ca256), "RSA");
+
+            /* SHA256 intermediate, outside the path of the first chain */
+            tm.checkServerTrusted(chainOf(c.leaf384, c.inter256), "RSA");
+            assertSigAlgRejected(tm, "SHA256",
+                chainOf(c.interLeaf384, c.inter256));
+            assertSigAlgRejected(tm, "SHA256",
+                chainOf(c.interLeaf384, c.inter256, c.ca256));
+
+            /* SHA256 intermediate above the one that signed the leaf */
+            assertSigAlgRejected(tm,
+                "intermediate CA skipped due to signature algorithm",
+                chainOf(c.subLeaf384, c.sub384, c.inter256));
+
+            /* Message names the leaf's issuer, though stray256 comes first */
+            assertSigAlgRejected(tm, "SigAlg Inter",
+                chainOf(c.interLeaf384, c.stray256, c.inter256));
+
+            /* Peer also sends a SHA384 cert for the intermediate */
+            List<X509Certificate> ret = tm.checkServerTrusted(
+                chainOf(c.interLeaf384, c.inter256, c.inter384), "RSA",
+                "localhost");
+            assertEquals(Arrays.asList(
+                chainOf(c.interLeaf384, c.inter384, c.ca256)), ret);
+
+            /* Two wrong certs for the intermediate come first. The first
+             * leads to no trust anchor, and the second has another key. */
+            ret = tm.checkServerTrusted(chainOf(c.interLeaf384,
+                c.interUntrusted384, c.interRekeyed384, c.inter384),
+                "RSA", "localhost");
+            assertEquals(Arrays.asList(
+                chainOf(c.interLeaf384, c.inter384, c.ca256)), ret);
+
+            /* WolfSSLX509 names some algorithms differently */
+            WolfSSLX509 wolfCert = new WolfSSLX509(
+                c.leaf256.getCertificate().getEncoded());
+            assertSigAlgRejected(tm, "SHA256", wolfCert);
+            wolfCert.free();
+            wolfCert = new WolfSSLX509(
+                c.leaf384.getCertificate().getEncoded());
+            tm.checkServerTrusted(new X509Certificate[] { wolfCert }, "RSA");
+
+            /* Freed, so it has no encoding */
+            wolfCert.free();
+            try {
+                tm.checkServerTrusted(new X509Certificate[] { wolfCert },
+                    "RSA");
+                fail("checkServerTrusted() accepted a freed cert");
+            } catch (CertificateException e) {
+                /* expected */
+            }
+
+            /* KeyStore has the intermediate, or a CA with its key. An extra
+             * cert does not shorten the returned chain. */
+            ret = trustManagerFor(c.ca256, c.inter256).checkServerTrusted(
+                chainOf(c.interLeaf384, c.inter256, c.ca256, c.interRekeyed384),
+                "RSA", "localhost");
+            assertEquals(Arrays.asList(
+                chainOf(c.interLeaf384, c.inter256, c.ca256)), ret);
+            ret = trustManagerFor(c.ca256, c.interRoot384)
+                .checkServerTrusted(chainOf(c.interLeaf384, c.inter256),
+                    "RSA", "localhost");
+            assertEquals(Arrays.asList(
+                chainOf(c.interLeaf384, c.interRoot384)), ret);
+        });
+    }
+
+    /**
+     * Verify that an expired CA cert, or one without keyCertSign, does not
+     * hide a usable cert for the same CA name and key.
+     */
+    @Test
+    public void testUnusableCaCertDoesNotHideUsableOne() throws Exception {
+
+        Assume.assumeTrue(WolfSSL.RsaEnabled() && WolfSSL.Sha256Enabled());
+
+        String usage = "keyCertSign,cRLSign";
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair key = kpg.generateKeyPair();
+
+        KeyStore.PrivateKeyEntry ca = tf.generateCert("Path CA", true, null,
+            usage);
+        KeyStore.PrivateKeyEntry good = tf.generateCert("Path Inter", true, ca,
+            usage, key, "SHA256");
+        KeyStore.PrivateKeyEntry expired = tf.generateCert("Path Inter", true,
+            ca, usage, key, "SHA256", Instant.now().minus(Duration.ofHours(1)));
+        KeyStore.PrivateKeyEntry noSign = tf.generateCert("Path Inter", true,
+            ca, "digitalSignature", key, "SHA256");
+        KeyStore.PrivateKeyEntry leaf = tf.generateCert("localhost", false,
+            good);
+        WolfSSLTrustX509 tm = trustManagerFor(ca);
+
+        for (X509Certificate[] chain : new X509Certificate[][] {
+            chainOf(leaf, good, expired), chainOf(leaf, expired, good),
+            chainOf(leaf, good, noSign), chainOf(leaf, noSign, good),
+            chainOf(leaf, expired, noSign, good) }) {
+
+            assertEquals(Arrays.asList(chainOf(leaf, good, ca)),
+                tm.checkServerTrusted(chain, "RSA", "localhost"));
+            tm.checkClientTrusted(chain, "RSA");
+        }
+
+        for (X509Certificate[] chain : new X509Certificate[][] {
+            chainOf(leaf, expired), chainOf(leaf, noSign),
+            chainOf(leaf, expired, noSign), chainOf(leaf, noSign, expired) }) {
+
+            try {
+                tm.checkServerTrusted(chain, "RSA");
+                fail("Accepted chain without a usable CA cert");
+            } catch (CertificateException e) {
+                /* expected */
+            }
+        }
+
+        runSingleHandshake(serverContextFor(leaf, expired, good),
+            tf.createSSLContextNoDefaults("TLS", provider,
+                new TrustManager[] { tm }, null), null);
+    }
+
+    /**
+     * Verify that an expired KeyStore CA does not hide a usable one, whether
+     * another CA or a renewed cert for the same CA.
+     */
+    @Test
+    public void testExpiredTrustAnchorDoesNotHideUsableOne() throws Exception {
+
+        Assume.assumeTrue(WolfSSL.RsaEnabled() && WolfSSL.Sha256Enabled());
+
+        String usage = "keyCertSign,cRLSign";
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair oldKey = kpg.generateKeyPair();
+        KeyPair interKey = kpg.generateKeyPair();
+
+        KeyStore.PrivateKeyEntry expired = tf.generateCert("Old Root", true,
+            null, usage, oldKey, "SHA256",
+            Instant.now().minus(Duration.ofHours(1)));
+        KeyStore.PrivateKeyEntry renewed = tf.generateCert("Old Root", true,
+            null, usage, oldKey, "SHA256");
+        KeyStore.PrivateKeyEntry other = tf.generateCert("New Root", true,
+            null, usage);
+        KeyStore.PrivateKeyEntry oldInter = tf.generateCert("Path Inter", true,
+            expired, usage, interKey, "SHA256");
+        KeyStore.PrivateKeyEntry newInter = tf.generateCert("Path Inter", true,
+            other, usage, interKey, "SHA256");
+        KeyStore.PrivateKeyEntry leaf = tf.generateCert("localhost", false,
+            newInter);
+
+        assertEquals(Arrays.asList(chainOf(leaf, newInter, other)),
+            trustManagerFor(expired, other).checkServerTrusted(
+                chainOf(leaf, oldInter, newInter), "RSA", "localhost"));
+
+        /* Only oldInter leads to a trusted CA. KeyStore order must not
+         * matter. */
+        X509Certificate[] chain = chainOf(leaf, newInter, oldInter);
+        for (WolfSSLTrustX509 tm : new WolfSSLTrustX509[] {
+            trustManagerFor(expired, renewed),
+            trustManagerFor(renewed, expired) }) {
+
+            assertEquals(Arrays.asList(chainOf(leaf, oldInter, renewed)),
+                tm.checkServerTrusted(chain, "RSA", "localhost"));
+            tm.checkServerTrusted(chain, "RSA");
+        }
+    }
+
+    /**
+     * Verify that path building asks native wolfSSL to check signatures when
+     * Java lacks the algorithm.
+     */
+    @Test
+    public void testPeerPathWithoutJavaSignatureAlgorithm() throws Exception {
+
+        SigAlgCerts c = new SigAlgCerts();
+
+        /* Only the last intermediate leads to the trusted CA. The first has
+         * another issuer, and the second another key. */
+        X509Certificate[] chain = chainOf(c.interLeaf384, c.interUntrusted384,
+            c.interRekeyed384, c.inter384);
+
+        for (int i = 0; i < chain.length; i++) {
+            chain[i] = new PublicKeyOverrideCert(chain[i],
+                chain[i].getPublicKey()) {
+
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public void verify(PublicKey key)
+                    throws NoSuchAlgorithmException {
+                    throw new NoSuchAlgorithmException("Test");
+                }
+            };
+        }
+
+        assertEquals(Arrays.asList(
+            chainOf(c.interLeaf384, c.inter384, c.ca256)),
+            trustManagerFor(c.ca256)
+                .checkServerTrusted(chain, "RSA", "localhost"));
+    }
+
+    /**
+     * Verify that an entry can disable an algorithm by its full name, a part
+     * of that name, its key algorithm, or its OID.
+     */
+    @Test
+    public void testDisabledSignatureAlgorithmsKeyNames() throws Exception {
+
+        SigAlgCerts c = new SigAlgCerts();
+        WolfSSLTrustX509 tm = trustManagerFor(c.ca256);
+
+        restoringDisabled(() -> {
+            for (String[] alg : new String[][] {
+                { "Ed25519", "EdDSA" }, { "Ed448", "EdDSA" },
+                { "ML-DSA-65", "ML-DSA" }, { "SHA1withDSA", "DSA" },
+                { "SHAwithDSA", "SHA1withDSA", "SHA1" },
+                { "SHA3-256withDSA", "SHA3-256", "1.2.3" } }) {
+
+                X509Certificate cert = sigAlgCert(c.leaf384, alg[0],
+                    "1.2.3", null);
+                setDisabled("RSA, EC, SHA, 1.2", "");
+                tm.checkServerTrusted(new X509Certificate[] { cert },
+                    "RSA");
+                for (String name : alg) {
+                    /* wolfJSSE reports "SHA" as "SHA1" */
+                    name = name.replace("SHAwith", "SHA1with");
+                    setDisabled(name, "");
+                    assertSigAlgRejected(tm, name, cert);
+                }
+            }
+        });
+    }
+
+    /**
+     * Verify that native wolfSSL names an algorithm for which Java returns only
+     * an OID, as Java before 16 does for SHA-3 signatures.
+     */
+    @Test
+    public void testDisabledSignatureAlgorithmsOidOnly() throws Exception {
+
+        final String oid = "2.16.840.1.101.3.4.3.14";
+        KeyStore.PrivateKeyEntry leaf = null;
+        SigAlgCerts c = new SigAlgCerts();
+        WolfSSLTrustX509 tm = trustManagerFor(c.ca256);
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+
+        kpg.initialize(2048);
+        try {
+            leaf = tf.generateCert("localhost", false, c.ca256, null,
+                kpg.generateKeyPair(), "SHA3-256");
+        } catch (WolfSSLException e) {
+            Assume.assumeNoException("SHA3-256 not compiled in", e);
+        }
+        X509Certificate cert = sigAlgCert(leaf, oid, oid, null);
+
+        restoringDisabled(() -> {
+            setDisabled("SHA256, EC", "");
+            tm.checkServerTrusted(new X509Certificate[] { cert }, "RSA");
+            for (String name : new String[] { "SHA3-256", "RSA",
+                "SHA3-256withRSA", oid }) {
+                setDisabled(name, "");
+                assertSigAlgRejected(tm, name, cert);
+            }
+        });
+    }
+
+    /**
+     * Verify that "EC" and "ECDSA" each disable ECDSA signatures.
+     */
+    @Test
+    public void testDisabledSignatureAlgorithmsEc() throws Exception {
+
+        Assume.assumeTrue(WolfSSL.EccEnabled() && WolfSSL.Sha256Enabled());
+
+        KeyStore.PrivateKeyEntry ca = tf.generateCert("SigAlg EC CA", true,
+            null, "keyCertSign,cRLSign", "EC", 256);
+        KeyStore.PrivateKeyEntry leaf = tf.generateCert("localhost", false,
+            ca, null, "EC", 256);
+        WolfSSLTrustX509 tm = trustManagerFor(ca);
+
+        restoringDisabled(() -> {
+            /* Java cannot parse this cert, but wolfSSL can */
+            WolfSSLX509 wolfCert = new WolfSSLX509(
+                Base64.getDecoder().decode(DUPLICATE_EXT_CERT));
+
+            setDisabled("RSA", "EC keySize < 224");
+            tm.checkServerTrusted(chainOf(leaf), "ECDSA");
+            for (String name : new String[] { "EC", "ECDSA" }) {
+                setDisabled(name, "");
+                assertSigAlgRejected(tm, name, chainOf(leaf));
+                assertSigAlgRejected(tm, name, wolfCert);
+            }
+            wolfCert.free();
+        });
+    }
+
+    /**
+     * Verify that WolfSSLTrustX509 checks the digests in RSASSA-PSS
+     * parameters, which the algorithm name omits.
+     */
+    @Test
+    public void testDisabledSignatureAlgorithmsPss() throws Exception {
+
+        final String pssOid = "1.2.840.113549.1.1.10";
+        AlgorithmParameters params = null;
+        SigAlgCerts c = new SigAlgCerts();
+        WolfSSLTrustX509 tm = trustManagerFor(c.ca256);
+
+        try {
+            params = AlgorithmParameters.getInstance(pssOid);
+        } catch (NoSuchAlgorithmException e) {
+            Assume.assumeNoException("JDK lacks RSASSA-PSS parameters", e);
+        }
+        params.init(new PSSParameterSpec("SHA-384", "MGF1",
+            MGF1ParameterSpec.SHA256, 48, 1));
+        final byte[] encodedParams = params.getEncoded();
+
+        restoringDisabled(() -> {
+            X509Certificate cert = pssCert(c.leaf384, pssOid, encodedParams);
+
+            setDisabled("SHA1", "");
+            tm.checkServerTrusted(new X509Certificate[] { cert }, "RSA");
+
+            /* Signature digest, MGF1 digest, and algorithm names */
+            setDisabled("SHA384", "");
+            assertSigAlgRejected(tm, "SHA-384", cert);
+            setDisabled("SHA256", "");
+            assertSigAlgRejected(tm, "SHA-256", cert);
+            setDisabled("RSASSA-PSS", "");
+            assertSigAlgRejected(tm, "RSASSA-PSS", cert);
+            setDisabled("RSA", "");
+            assertSigAlgRejected(tm, "RSA", cert);
+            setDisabled("SHA384withRSAandMGF1", "");
+            assertSigAlgRejected(tm, "SHA-384withRSAandMGF1", cert);
+
+            /* Absent or NULL parameters mean SHA-1 */
+            for (byte[] p : new byte[][] { null, { 0x05, 0x00 } }) {
+                cert = pssCert(c.leaf384, pssOid, p);
+                setDisabled("SHA256", "");
+                tm.checkServerTrusted(new X509Certificate[] { cert },
+                    "RSA");
+                setDisabled("SHA1", "");
+                assertSigAlgRejected(tm, "SHA1", cert);
+            }
+
+            /* Reject unreadable parameters only if they may name a
+             * disabled digest */
+            cert = pssCert(c.leaf384, pssOid, new byte[] { 0x01 });
+            setDisabled("MD2, MD5", "");
+            tm.checkServerTrusted(new X509Certificate[] { cert }, "RSA");
+            for (String name : new String[] { "SHA1",
+                "SHA256withRSAandMGF1", "SHA-512/256",
+                "SHA512/256withRSAandMGF1", "SHA3-256",
+                "SHA3-256withRSAandMGF1" }) {
+                setDisabled(name, "");
+                assertSigAlgRejected(tm, "unknown digest", cert);
+            }
+        });
+    }
+
+    /* Wrap a certificate so that it reports an RSASSA-PSS signature */
+    private static X509Certificate pssCert(KeyStore.PrivateKeyEntry entry,
+        String oid, byte[] params) {
+        return sigAlgCert(entry, "RSASSA-PSS", oid, params);
+    }
+
+    /* Wrap a certificate so that it reports another signature algorithm */
+    private static X509Certificate sigAlgCert(KeyStore.PrivateKeyEntry entry,
+        final String name, final String oid, final byte[] params) {
+
+        X509Certificate cert = (X509Certificate)entry.getCertificate();
+
+        return new PublicKeyOverrideCert(cert, cert.getPublicKey()) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public String getSigAlgName() {
+                return name;
+            }
+
+            @Override
+            public String getSigAlgOID() {
+                return oid;
+            }
+
+            @Override
+            public byte[] getSigAlgParams() {
+                return params;
+            }
+        };
+    }
+
+    /**
+     * Verify that TLS handshakes with SSLSocket and SSLEngine reject disabled
+     * signature algorithms, even though native verification passes.
+     */
+    @Test
+    public void testTlsHandshakeEnforcesDisabledSignatureAlgorithms()
+        throws Exception {
+
+        SigAlgCerts c = new SigAlgCerts();
+        List<String> protocols = new ArrayList<String>();
+
+        if (WolfSSL.TLSv12Enabled()) {
+            protocols.add("TLSv1.2");
+        }
+        if (WolfSSL.TLSv13Enabled()) {
+            protocols.add("TLSv1.3");
+        }
+
+        restoringDisabled(() -> {
+            setDisabled("", "");
+            SSLContext leaf256Ctx = serverContextFor(c.leaf256);
+            SSLContext leaf384Ctx = serverContextFor(c.leaf384);
+            SSLContext inter256Ctx = serverContextFor(c.interLeaf384,
+                c.inter256);
+            SSLContext bothInterCtx = serverContextFor(c.interLeaf384,
+                c.inter256, c.inter384);
+
+            /* Use a new client context each time, so that none has seen a
+             * disabled algorithm */
+            runSingleHandshake(leaf256Ctx, clientContextFor(c), null);
+            runSingleHandshake(inter256Ctx, clientContextFor(c), null);
+
+            for (String[] props : new String[][] {
+                { "SHA256", "" }, { "", "SHA256withRSA" } }) {
+
+                setDisabled(props[0], props[1]);
+                for (String protocol : protocols) {
+                    runSingleHandshake(leaf256Ctx,
+                        clientContextFor(c, protocol), "SHA256");
+                    runSingleHandshake(inter256Ctx,
+                        clientContextFor(c, protocol), "SHA256");
+                    runSingleHandshake(leaf384Ctx,
+                        clientContextFor(c, protocol), null);
+                    runSingleHandshake(bothInterCtx,
+                        clientContextFor(c, protocol), null);
+
+                    assertEquals(-1, runEngineHandshake(leaf256Ctx,
+                        clientContextFor(c, protocol)));
+                    assertEquals(-1, runEngineHandshake(inter256Ctx,
+                        clientContextFor(c, protocol)));
+                    assertEquals(0, runEngineHandshake(leaf384Ctx,
+                        clientContextFor(c, protocol)));
+                }
+            }
+        });
+    }
+
+    /**
+     * Verify that a CA cert signed with a disabled algorithm cannot complete
+     * a later chain. Native wolfSSL caches peer CA certs in the SSLContext,
+     * including those that a chain does not need and those disabled later.
+     */
+    @Test
+    public void testTlsHandshakeIgnoresCachedDisabledCa() throws Exception {
+
+        SigAlgCerts c = new SigAlgCerts();
+
+        restoringDisabled(() -> {
+            setDisabled("", "");
+            SSLContext unusedInterCtx = serverContextFor(c.leaf384,
+                c.inter256);
+            SSLContext inter256Ctx = serverContextFor(c.interLeaf384,
+                c.inter256);
+            SSLContext noInterCtx = serverContextFor(c.interLeaf384);
+            SSLContext sameNameCtx = serverContextFor(c.interLeaf384,
+                c.interUntrusted384, c.interRekeyed384, c.inter384);
+
+            /* Property tightened after native wolfSSL cached the CA */
+            SSLContext clientCtx = clientContextFor(c);
+            runSingleHandshake(inter256Ctx, clientCtx, null);
+            setDisabled("SHA256", "");
+            runSingleHandshake(noInterCtx, clientCtx, "Failed to verify");
+
+            /* Native wolfSSL caches no CA from a rejected chain, unless it
+             * skips the verify callback for CA certs */
+            WolfSSLTrustX509 tm = trustManagerFor(c.ca256);
+            clientCtx = tf.createSSLContextNoDefaults("TLS", provider,
+                new TrustManager[] { tm }, null);
+            runSingleHandshake(inter256Ctx, clientCtx, "SHA256");
+            assertEquals(!WolfSSL.verifyCbAllCertsEnabled(),
+                isDisabledCaCached(tm));
+            runSingleHandshake(noInterCtx, clientCtx, "Failed to verify");
+
+            /* CA sent in a chain valid without it */
+            runSingleHandshake(unusedInterCtx, clientCtx, null);
+            assertTrue(isDisabledCaCached(tm));
+            runSingleHandshake(noInterCtx, clientCtx, "Failed to verify");
+
+            /* Same context still accepts a valid chain that has several
+             * certs with one CA name */
+            runSingleHandshake(sameNameCtx, clientCtx, null);
+
+            /* The cached CA matters only while an algorithm is disabled */
+            setDisabled("", "");
+            assertFalse(mayUseDisabledSigAlg(tm, chainOf(c.interLeaf384)));
+            setDisabled("SHA256", "");
+            assertTrue(mayUseDisabledSigAlg(tm, chainOf(c.interLeaf384)));
+        });
+    }
+
+    /**
+     * Verify that a client still checks the hostname when the TrustManager,
+     * not native wolfSSL alone, verifies the chain.
+     */
+    @Test
+    public void testTlsHandshakeChecksHostnameWithDisabledCa()
+        throws Exception {
+
+        SigAlgCerts c = new SigAlgCerts();
+        KeyStore.PrivateKeyEntry leaf = tf.generateCert("example.com", false,
+            c.ca256, null, new KeyPair(c.leaf384.getCertificate()
+                .getPublicKey(), c.leaf384.getPrivateKey()), "SHA384");
+
+        restoringDisabled(() -> {
+            setDisabled("SHA256", "");
+
+            /* Valid without inter256, which has a disabled algorithm */
+            SSLContext serverCtx = serverContextFor(leaf, c.inter256);
+
+            runSingleHandshake(serverCtx, clientContextFor(c),
+                "example.com", null);
+            runSingleHandshake(serverCtx, clientContextFor(c),
+                "www.invalid.com", "Hostname");
+
+            assertEquals(0, runEngineHandshake(serverCtx,
+                clientContextFor(c), "example.com"));
+            assertEquals(-1, runEngineHandshake(serverCtx,
+                clientContextFor(c), "www.invalid.com"));
+            assertTrue("Unexpected exception: " + tf.lastConnectionException,
+                tf.lastConnectionException.getCause()
+                    instanceof CertificateException);
+        });
+    }
+
+    /**
+     * Verify that a server with wantClientAuth set rejects a client chain that
+     * it cannot read, and caches no CA cert from it. Such a server accepts a
+     * client that sends no cert, but must not treat an unreadable chain as
+     * none. SunJSSE is the client, since it sends any chain unchecked.
+     */
+    @Test
+    public void testWantClientAuthRejectsUnreadableChain() throws Exception {
+
+        Assume.assumeTrue(Security.getProvider("SunJSSE") != null);
+        Assume.assumeTrue(WolfSSL.TLSv12Enabled());
+
+        SigAlgCerts c = new SigAlgCerts();
+        PrivateKey key = c.leaf384.getPrivateKey();
+        WolfSSLTrustX509 tm = trustManagerFor(c.ca256);
+        X509Certificate[] untrusted = chainOf(c.interLeaf384, c.inter384);
+        X509Certificate[] corrupt = chainOf(c.leaf384, c.inter384,
+            c.inter256);
+
+        /* Java cannot read the first chain, which leads to no trusted CA.
+         * Native wolfSSL cannot read the second. */
+        untrusted[1] = encodedAs(untrusted[1],
+            Base64.getDecoder().decode(DUPLICATE_EXT_CERT));
+        corrupt[1] = encodedAs(corrupt[1],
+            new byte[] { 0x30, 0x03, 0x01, 0x02, 0x03 });
+
+        restoringDisabled(() -> {
+            /* SunJSSE reads the properties once, so create clients first */
+            SSLContext noCertClient = sunClientContextFor(null, null);
+            SSLContext untrustedClient = sunClientContextFor(key, untrusted);
+            SSLContext corruptClient = sunClientContextFor(key, corrupt);
+            SSLContext noInterClient = sunClientContextFor(key,
+                chainOf(c.interLeaf384));
+            SSLContext sha256Client = sunClientContextFor(key,
+                chainOf(c.interLeaf384, c.inter256));
+            SSLContext goodClient = sunClientContextFor(key,
+                chainOf(c.interLeaf384, c.inter384));
+
+            setDisabled("SHA256", "");
+            SSLContext serverCtx = serverContextFor(
+                new TrustManager[] { tm }, c.leaf384);
+
+            assertNull(runWantClientAuth(serverCtx, noCertClient));
+            assertClientRejected(serverCtx, untrustedClient, "unreadable");
+            if (WolfSSL.verifyCbAllCertsEnabled()) {
+                assertClientRejected(serverCtx, corruptClient, "unreadable");
+            } else {
+                /* Native wolfSSL fails before it calls the callback */
+                assertNotNull(runWantClientAuth(serverCtx, corruptClient));
+            }
+            assertClientRejected(serverCtx, sha256Client, "SHA256");
+            assertEquals(!WolfSSL.verifyCbAllCertsEnabled(),
+                isDisabledCaCached(tm));
+
+            /* Would succeed only if the server had cached the CA */
+            assertClientRejected(serverCtx, noInterClient,
+                "Failed to verify");
+
+            assertNull(runWantClientAuth(serverCtx, goodClient));
+        });
+    }
+
+    /* Wrap a certificate so that it returns another encoding */
+    private static X509Certificate encodedAs(X509Certificate cert,
+        final byte[] der) {
+
+        return new PublicKeyOverrideCert(cert, cert.getPublicKey()) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public byte[] getEncoded() {
+                return der.clone();
+            }
+        };
+    }
+
+    /* Return true if tm assumes native wolfSSL cached a disabled CA cert */
+    private static boolean isDisabledCaCached(WolfSSLTrustX509 tm)
+        throws Exception {
+
+        Field field = WolfSSLTrustX509.class.getDeclaredField(
+            "disabledCaCached");
+        field.setAccessible(true);
+
+        return field.getBoolean(tm);
+    }
+
+    /* Return true if tm must verify the chain, even if native wolfSSL
+     * accepts it */
+    private static boolean mayUseDisabledSigAlg(WolfSSLTrustX509 tm,
+        X509Certificate[] chain) throws Exception {
+
+        Method method = WolfSSLTrustX509.class.getDeclaredMethod(
+            "mayUseDisabledSigAlg", X509Certificate[].class);
+        method.setAccessible(true);
+
+        return (Boolean)method.invoke(tm, (Object)chain);
+    }
+
+    /* Create a SunJSSE TLS 1.2 client that sends the given chain, or none if
+     * null, and trusts any server. trustAllCerts is an extended TrustManager,
+     * so SunJSSE adds no checks that would read and keep the properties. */
+    private SSLContext sunClientContextFor(PrivateKey key,
+        X509Certificate[] chain) {
+
+        KeyManager[] kms = (chain == null) ? null : new KeyManager[] {
+            new WolfSSLPQCTestUtil.SinglePemKeyManager("client", chain, key)
+        };
+
+        return tf.createSSLContextNoDefaults("TLSv1.2", "SunJSSE",
+            trustAllCerts, kms);
+    }
+
+    /* Run one handshake with wantClientAuth set. Return the server's
+     * exception, or null if it accepted the client. */
+    private static Exception runWantClientAuth(SSLContext serverCtx,
+        SSLContext clientCtx) throws Exception {
+
+        final SSLServerSocket serverSock =
+            WolfSSLTestFactory.createServerSocket(serverCtx, 0);
+        final SSLSocket client = (SSLSocket)clientCtx.getSocketFactory()
+            .createSocket();
+        Exception serverErr = null;
+
+        serverSock.setSoTimeout(5000);
+        serverSock.setWantClientAuth(true);
+
+        Thread clientThread = new Thread(() -> {
+            try {
+                client.connect(new InetSocketAddress("127.0.0.1",
+                    serverSock.getLocalPort()), 5000);
+                client.setSoTimeout(5000);
+                client.startHandshake();
+            } catch (Exception e) {
+                /* Expected if the server rejects the client */
+            }
+        });
+        clientThread.start();
+
+        try (SSLSocket s = (SSLSocket)serverSock.accept()) {
+            s.setSoTimeout(5000);
+            try {
+                s.startHandshake();
+            } catch (SSLHandshakeException e) {
+                serverErr = e;
+            }
+        } finally {
+            clientThread.join(6000);
+            client.close();
+            serverSock.close();
+        }
+
+        assertFalse("Client thread did not exit", clientThread.isAlive());
+
+        return serverErr;
+    }
+
+    /* Assert that a wantClientAuth server rejects the client with a
+     * CertificateException whose message contains expected */
+    private static void assertClientRejected(SSLContext serverCtx,
+        SSLContext clientCtx, String expected) throws Exception {
+
+        Exception err = runWantClientAuth(serverCtx, clientCtx);
+
+        assertNotNull("Server accepted client, expected: " + expected, err);
+        assertTrue("Unexpected cause: " + err.getCause(),
+            err.getCause() instanceof CertificateException);
+        assertTrue("Unexpected message: " + err.getCause(),
+            err.getCause().getMessage().contains(expected));
+    }
+
+    /* Create a client SSLContext that trusts ca256 */
+    private SSLContext clientContextFor(SigAlgCerts c) throws Exception {
+        return clientContextFor(c, "TLS");
+    }
+
+    /* Create a client SSLContext that trusts ca256 and uses one protocol */
+    private SSLContext clientContextFor(SigAlgCerts c, String protocol)
+        throws Exception {
+
+        return tf.createSSLContextNoDefaults(protocol, provider,
+            new TrustManager[] { trustManagerFor(c.ca256) }, null);
+    }
+
+    /* Enable HTTPS hostname verification. Send the hostname as SNI. */
+    private static SSLParameters withHttpsHost(SSLParameters params,
+        String host) {
+
+        List<SNIServerName> names = new ArrayList<>(1);
+        names.add(new SNIHostName(host));
+        params.setServerNames(names);
+        params.setEndpointIdentificationAlgorithm("HTTPS");
+
+        return params;
+    }
+
+    /* Run one SSLEngine handshake. Return 0 on success, -1 on failure. */
+    private static int runEngineHandshake(SSLContext serverCtx,
+        SSLContext clientCtx) {
+        return runEngineHandshake(serverCtx, clientCtx, null);
+    }
+
+    /* Run one SSLEngine handshake. If httpsHost is not null, the client
+     * verifies it. */
+    private static int runEngineHandshake(SSLContext serverCtx,
+        SSLContext clientCtx, String httpsHost) {
+
+        SSLEngine server = serverCtx.createSSLEngine();
+        SSLEngine client = clientCtx.createSSLEngine("localhost", 11111);
+
+        server.setUseClientMode(false);
+        client.setUseClientMode(true);
+        if (httpsHost != null) {
+            client.setSSLParameters(
+                withHttpsHost(client.getSSLParameters(), httpsHost));
+        }
+
+        return tf.testConnection(server, client, null, null, "test");
+    }
+
+    /* Create a server SSLContext from the first entry's key and all entries'
+     * certificates */
+    private SSLContext serverContextFor(KeyStore.PrivateKeyEntry... entries)
+        throws Exception {
+        return serverContextFor(null, entries);
+    }
+
+    /* Create a server SSLContext that verifies clients with tms */
+    private SSLContext serverContextFor(TrustManager[] tms,
+        KeyStore.PrivateKeyEntry... entries) throws Exception {
+
+        KeyStore ks = KeyStore.getInstance(tf.keyStoreType);
+        ks.load(null, null);
+        ks.setKeyEntry("server", entries[0].getPrivateKey(),
+            WolfSSLTestFactory.jksPass, chainOf(entries));
+
+        return tf.createSSLContextNoDefaults("TLS", provider, tms,
+            tf.createKeyManager("SunX509", ks, provider));
+    }
+
     /**
      * Run a single loopback TLS handshake and assert either success
      * (expectedErrSubstr == null) or a handshake failure caused by a
@@ -5782,6 +6758,16 @@ public class WolfSSLTrustX509Test {
      */
     private void runSingleHandshake(SSLContext serverCtx,
         SSLContext clientCtx, String expectedErrSubstr) throws Exception {
+        runSingleHandshake(serverCtx, clientCtx, null, expectedErrSubstr);
+    }
+
+    /**
+     * Run a single loopback TLS handshake, as above. If httpsHost is not null,
+     * the client verifies it.
+     */
+    private void runSingleHandshake(SSLContext serverCtx,
+        SSLContext clientCtx, String httpsHost, String expectedErrSubstr)
+        throws Exception {
 
         SSLServerSocket serverSock = null;
         SSLSocket clientSock = null;
@@ -5808,11 +6794,15 @@ public class WolfSSLTrustX509Test {
             clientSock = (SSLSocket)clientCtx.getSocketFactory()
                 .createSocket("127.0.0.1", serverSock.getLocalPort());
             clientSock.setSoTimeout(5000);
+            if (httpsHost != null) {
+                clientSock.setSSLParameters(
+                    withHttpsHost(clientSock.getSSLParameters(), httpsHost));
+            }
             if (expectedErrSubstr != null) {
                 try {
                     clientSock.startHandshake();
-                    fail("Expected SSLHandshakeException for undersized " +
-                        "peer certificate (" + expectedErrSubstr + ")");
+                    fail("Expected SSLHandshakeException for peer " +
+                        "certificate (" + expectedErrSubstr + ")");
                 } catch (SSLHandshakeException e) {
                     assertTrue("Expected CertificateException cause, got: " +
                         e.getCause(),
