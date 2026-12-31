@@ -174,11 +174,15 @@ public class WolfSSLCertManager {
 
                 if (ks.isKeyEntry(name)) {
                     Certificate[] chain = ks.getCertificateChain(name);
-                    if (chain != null) {
+                    if (chain != null && chain.length > 0 &&
+                        chain[0] instanceof X509Certificate) {
                         cert = (X509Certificate) chain[0];
                     }
                 } else {
-                    cert = (X509Certificate) ks.getCertificate(name);
+                    Certificate c = ks.getCertificate(name);
+                    if (c instanceof X509Certificate) {
+                        cert = (X509Certificate) c;
+                    }
                 }
 
                 if (cert != null && (cert.getBasicConstraints() >= 0 ||

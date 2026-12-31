@@ -411,6 +411,10 @@ public class WolfSSLContext extends SSLContextSpi {
             throw new IllegalArgumentException("wolfSSL failed to load " +
                 "any trusted CA certificates from TrustManager");
         }
+
+        /* Include certs that native refused to load, such as expired or
+         * undersized ones */
+        authStore.setTrustedCerts(caList);
     }
 
     /* Format an array of objects as "[Class1, Class2, ...]" for debug
