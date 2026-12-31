@@ -46,10 +46,12 @@ import java.util.Arrays;
 import java.util.logging.Handler;
 import java.util.logging.Logger;
 import java.util.logging.StreamHandler;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.CountDownLatch;
@@ -7122,6 +7124,141 @@ public class WolfSSLSessionTest {
             }
             return descs;
         }
+    }
+
+    @Test
+    public void test_WolfSSLSession_getIOCtxDuringShutdown()
+        throws Exception {
+        runGetIOCtxDuringClose(false, false);
+    }
+
+    @Test
+    public void test_WolfSSLSession_getIOCtxDuringFree()
+        throws Exception {
+        runGetIOCtxDuringClose(true, false);
+    }
+
+    @Test
+    public void test_WolfSSLSession_getIOCtxDuringWriteAndFree()
+        throws Exception {
+        runGetIOCtxDuringClose(true, true);
+    }
+
+    /**
+     * I/O callbacks run with the native session lock held, so getting the I/O
+     * contexts there must not wait on a thread inside shutdownSSL() or
+     * freeSSL().
+     */
+    private void runGetIOCtxDuringClose(boolean free, boolean write)
+        throws Exception {
+
+        final Object readCtx = new Object();
+        final Object writeCtx = new Object();
+        final Object[] seen = new Object[3];
+        final boolean[] closerInNative = new boolean[1];
+        final WolfSSLContext cliCtx =
+            new WolfSSLContext(WolfSSL.SSLv23_ClientMethod());
+        final WolfSSLSession ssl = new WolfSSLSession(cliCtx);
+
+        final FutureTask<Integer> io = new FutureTask<>(() -> write ?
+            ssl.write(new byte[1], 1) : ssl.read(new byte[1], 1));
+        final FutureTask<Void> close = new FutureTask<>(() -> {
+            if (free) {
+                ssl.freeSSL();
+            } else {
+                ssl.shutdownSSL();
+            }
+            return null;
+        });
+
+        /* Daemon threads, so a deadlock can't block JVM exit */
+        final Thread ioThread = new Thread(io);
+        final Thread closer = new Thread(close);
+        ioThread.setDaemon(true);
+        closer.setDaemon(true);
+
+        ssl.setIOReadCtx(readCtx);
+        ssl.setIOWriteCtx(writeCtx);
+
+        final Runnable getContexts = () -> {
+            closer.start();
+            closerInNative[0] = waitForNativeSessionCall(closer);
+            seen[0] = ssl.getIOReadCtx();
+            seen[1] = ssl.getIOWriteCtx();
+        };
+        ssl.setIOSend((s, buf, sz, arg) -> {
+            if (!write) {
+                return sz;
+            }
+            seen[2] = arg;
+            getContexts.run();
+            return WolfSSL.WOLFSSL_CBIO_ERR_CONN_CLOSE;
+        });
+        ssl.setIORecv((s, buf, sz, arg) -> {
+            seen[2] = arg;
+            getContexts.run();
+            return WolfSSL.WOLFSSL_CBIO_ERR_CONN_CLOSE;
+        });
+
+        try {
+            ioThread.start();
+            try {
+                assertTrue(io.get(10, TimeUnit.SECONDS) < 0);
+            } catch (ExecutionException e) {
+                /* Session can be freed before read()/write() returns */
+                assertTrue("unexpected exception: " + e.getCause(),
+                    free && e.getCause() instanceof IllegalStateException);
+            }
+            assertTrue("closer did not reach native code", closerInNative[0]);
+            close.get(10, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            /* Not freeing session, would block on the same locks */
+            fail("deadlock between I/O callback and " +
+                (free ? "freeSSL()" : "shutdownSSL()"));
+        }
+
+        assertSame(readCtx, seen[0]);
+        assertSame(writeCtx, seen[1]);
+        assertSame(write ? writeCtx : readCtx, seen[2]);
+
+        ssl.freeSSL();
+        try {
+            ssl.getIOReadCtx();
+            fail("getting read context after free should fail");
+        } catch (IllegalStateException e) {
+            /* expected */
+        }
+        try {
+            ssl.getIOWriteCtx();
+            fail("getting write context after free should fail");
+        } catch (IllegalStateException e) {
+            /* expected */
+        }
+        cliCtx.free();
+    }
+
+    /**
+     * Wait up to 5 seconds for thread to be inside a native WolfSSLSession
+     * method. shutdownSSL() and freeSSL() hold their Java locks there.
+     */
+    private boolean waitForNativeSessionCall(Thread thread) {
+
+        for (int i = 0; i < 500; i++) {
+            StackTraceElement[] stack = thread.getStackTrace();
+            if (stack.length > 0 && stack[0].isNativeMethod() &&
+                stack[0].getClassName().equals(
+                    WolfSSLSession.class.getName())) {
+                return true;
+            }
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+
+        return false;
     }
 
     /**
