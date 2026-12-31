@@ -1136,6 +1136,13 @@ static int socketPoll(SSLAppData* appData, int sockfd, int timeout_ms,
 
             }
             else if (fds[0].revents & POLLERR) {  /* exceptional error */
+                /* TCP reset sets POLLERR just before POLLIN, wait 1 ms and
+                 * check if readable */
+                poll(NULL, 0, 1);
+                poll(fds, 1, 0);
+                if (fds[0].revents & POLLIN) {
+                    return WOLFJNI_IO_EVENT_RECV_READY;
+                }
                 return WOLFJNI_IO_EVENT_ERROR;
 
             }
