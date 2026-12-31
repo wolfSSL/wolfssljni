@@ -300,7 +300,7 @@ jobs:
           $content = Get-Content $userSettingsPath -Raw
           Write-Output "Original file size: $($content.Length) characters"
 
-          $newDefines = "#define NO_OLD_TLS`n#define WOLFSSL_ALWAYS_KEEP_SNI`n#define WOLFSSL_JNI`n#define HAVE_EX_DATA`n#define OPENSSL_EXTRA`n#define OPENSSL_ALL`n#define HAVE_CRL`n#define HAVE_OCSP`n#define PERSIST_SESSION_CACHE`n#define PERSIST_CERT_CACHE`n#define HAVE_ECC`n#define HAVE_DH`n#define WOLFSSL_CERT_EXT`n#define WOLFSSL_CERT_GEN`n#define WOLFSSL_KEY_GEN`n#define WOLFSSL_CERT_REQ`n#define WOLFSSL_ALT_NAMES`n#define HAVE_TLS_EXTENSIONS`n#define HAVE_SNI`n#define HAVE_ALPN`n#define KEEP_PEER_CERT`n#define SESSION_CERTS`n#define WOLFSSL_ALT_CERT_CHAINS`n#define WOLFSSL_ALWAYS_VERIFY_CB`n`n"
+          $newDefines = "#define NO_OLD_TLS`n#define WOLFSSL_ALWAYS_KEEP_SNI`n#define WOLFSSL_JNI`n#define HAVE_EX_DATA`n#define OPENSSL_EXTRA`n#define OPENSSL_ALL`n#define HAVE_CRL`n#define HAVE_OCSP`n#define PERSIST_SESSION_CACHE`n#define PERSIST_CERT_CACHE`n#define HAVE_ECC`n#define HAVE_DH`n#define WOLFSSL_CERT_EXT`n#define WOLFSSL_CERT_GEN`n#define WOLFSSL_KEY_GEN`n#define WOLFSSL_CERT_REQ`n#define WOLFSSL_ALT_NAMES`n#define HAVE_TLS_EXTENSIONS`n#define HAVE_SNI`n#define HAVE_ALPN`n#define KEEP_PEER_CERT`n#define SESSION_CERTS`n#define WOLFSSL_ALT_CERT_CHAINS`n#define WOLFSSL_ALWAYS_VERIFY_CB`n#define WOLFSSL_VERIFY_CB_ALL_CERTS`n`n"
 
           # Try multiple possible insertion points
           $insertPoints = @(

@@ -32,6 +32,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Date;
 import java.util.Locale;
 import java.time.Instant;
@@ -4525,5 +4526,42 @@ public class WolfSSLCertificateTest {
         }
 
         caCert.free();
+    }
+
+    /* Self-signed Ed25519 CA cert */
+    private static final String ED25519_CA_CERT =
+        "MIIBQDCB86ADAgECAhQhpLTEuD/M7nf3nJdWdmTyeCprFjAFBgMrZXAwFTETMB" +
+        "EGA1UEAwwKRWQyNTUxOSBDQTAgFw0yNjAxMDEwMDAwMDBaGA8yMTI2MDEwMTAw" +
+        "MDAwMFowFTETMBEGA1UEAwwKRWQyNTUxOSBDQTAqMAUGAytlcAMhAPzvB0TIXj" +
+        "fXDrTqad6FFY6Nyum4AfjOFyG7T3t/we42o1MwUTAdBgNVHQ4EFgQUNYG7mP2z" +
+        "nf8nKAedy/abdBCtHWEwHwYDVR0jBBgwFoAUNYG7mP2znf8nKAedy/abdBCtHW" +
+        "EwDwYDVR0TAQH/BAUwAwEB/zAFBgMrZXADQQA0t36reOIHqPB3T7R/DWTXTRIt" +
+        "Gh2Cagk5F5NW+mGaOYR1w8MoPr/zXfopTG2CCDlAVBs2UX8fNwF+2QC98Z8B";
+
+    @Test
+    public void testVerifyEd25519() throws Exception {
+
+        WolfSSLCertificate ca = null;
+
+        try {
+            ca = new WolfSSLCertificate(
+                Base64.getDecoder().decode(ED25519_CA_CERT));
+        } catch (WolfSSLException e) {
+            Assume.assumeNoException("wolfSSL cannot load Ed25519 certs", e);
+        }
+
+        try {
+            byte[] key = ca.getPubkey();
+            assertNotNull(key);
+
+            /* Support depends on the wolfSSL version and build options */
+            Assume.assumeTrue("wolfSSL cannot verify Ed25519 certs",
+                ca.verify(key, key.length));
+
+            key[key.length - 1] ^= 1;
+            assertFalse(ca.verify(key, key.length));
+        } finally {
+            ca.free();
+        }
     }
 }

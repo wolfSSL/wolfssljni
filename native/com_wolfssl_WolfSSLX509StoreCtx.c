@@ -35,7 +35,6 @@ JNIEXPORT jobjectArray JNICALL Java_com_wolfssl_WolfSSLX509StoreCtx_X509_1STORE_
 {
 #ifdef OPENSSL_EXTRA
     jclass arrType;
-    jclass excClass = NULL;
     X509* x509 = NULL;
     WOLFSSL_STACK* sk = NULL;
     WOLFSSL_X509_STORE_CTX* store = (WOLFSSL_X509_STORE_CTX*)(uintptr_t)ctx;
@@ -43,24 +42,20 @@ JNIEXPORT jobjectArray JNICALL Java_com_wolfssl_WolfSSLX509StoreCtx_X509_1STORE_
     int derSz = 0, skNum = 0, i = 0;
     jobjectArray certArr = NULL;
     jbyteArray derArr = NULL;
-    jbyte* buf = NULL;
     (void)jcl;
 
     if (jenv == NULL || store == NULL) {
         return NULL;
     }
 
-    /* find exception class */
-    excClass = (*jenv)->FindClass(jenv, "com/wolfssl/WolfSSLJNIException");
-    if ((*jenv)->ExceptionOccurred(jenv)) {
-        (*jenv)->ExceptionDescribe(jenv);
-        (*jenv)->ExceptionClear(jenv);
-        return NULL;
-    }
-
     /* get WOLFSSL_STACK of WOLFSSL_X509 certs */
     sk = wolfSSL_X509_STORE_GetCerts(store);
     if (sk == NULL) {
+        /* NULL if peer sent no certs or sent one that cannot be read. Throw
+         * for the latter, since Java takes NULL alone to mean none sent. */
+        if (store->totalCerts > 0) {
+            throwWolfSSLException(jenv, "Failed to read peer cert chain");
+        }
         return NULL;
     }
 
@@ -84,29 +79,24 @@ JNIEXPORT jobjectArray JNICALL Java_com_wolfssl_WolfSSLX509StoreCtx_X509_1STORE_
 
         if (der == NULL) {
             /* If one cert has no retrievable DER, the chain would be
-             * incomplete. Return null to fail closed. */
+             * incomplete. Throw to fail closed. */
             wolfSSL_sk_X509_pop_free(sk, NULL);
+            throwWolfSSLException(jenv, "Failed to read peer cert DER");
             return NULL;
         }
 
         /* create byte[] per WOLFSSL_X509 der, add to certArr[] */
         derArr = (*jenv)->NewByteArray(jenv, derSz);
-        if (!derArr) {
-            (*jenv)->ThrowNew(jenv, excClass,
-                "Failed to create byte array in native getDerCerts()");
+        if (derArr == NULL) {
+            /* JNI does not promise an exception here, so throw if none */
+            if (!(*jenv)->ExceptionCheck(jenv)) {
+                throwWolfSSLException(jenv,
+                    "Failed to create byte array in native getDerCerts()");
+            }
             wolfSSL_sk_X509_pop_free(sk, NULL);
             return NULL;
         }
-
-        buf = (*jenv)->GetByteArrayElements(jenv, derArr, NULL);
-        if ((*jenv)->ExceptionOccurred(jenv)) {
-            (*jenv)->ExceptionDescribe(jenv);
-            (*jenv)->ExceptionClear(jenv);
-            wolfSSL_sk_X509_pop_free(sk, NULL);
-            return NULL;
-        }
-        XMEMCPY(buf, der, derSz);
-        (*jenv)->ReleaseByteArrayElements(jenv, derArr, buf, 0);
+        (*jenv)->SetByteArrayRegion(jenv, derArr, 0, derSz, (const jbyte*)der);
 
     #if LIBWOLFSSL_VERSION_HEX >= 0x05008000
         /* Reverse order, so peer cert is first in returned array,
@@ -126,9 +116,9 @@ JNIEXPORT jobjectArray JNICALL Java_com_wolfssl_WolfSSLX509StoreCtx_X509_1STORE_
 
     return certArr;
 #else
-    (void)jenv;
     (void)jcl;
     (void)ctx;
+    throwWolfSSLException(jenv, "Reading peer certs needs OPENSSL_EXTRA");
     return NULL;
 #endif
 }

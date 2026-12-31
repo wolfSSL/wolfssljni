@@ -159,6 +159,7 @@ section titled `/* Configuration */`:
 #define SESSION_CERTS
 #define WOLFSSL_ALT_CERT_CHAINS
 #define WOLFSSL_ALWAYS_VERIFY_CB
+#define WOLFSSL_VERIFY_CB_ALL_CERTS
 ```
 
 After editing and saving the `user_settings.h` file, select one of the following
@@ -249,6 +250,7 @@ and set the values for `HAVE_FIPS`, `HAVE_FIPS_VERSION`, and
 #define SESSION_CERTS
 #define WOLFSSL_ALT_CERT_CHAINS
 #define WOLFSSL_ALWAYS_VERIFY_CB
+#define WOLFSSL_VERIFY_CB_ALL_CERTS
 #define WOLFSSL_TLS13
 #define HAVE_FFDHE_2048
 ```
@@ -342,6 +344,7 @@ The following additional defines will also need to be added to
 #define SESSION_CERTS
 #define WOLFSSL_ALT_CERT_CHAINS
 #define WOLFSSL_ALWAYS_VERIFY_CB
+#define WOLFSSL_VERIFY_CB_ALL_CERTS
 ```
 
 For additional help, contact support@wolfssl.com.

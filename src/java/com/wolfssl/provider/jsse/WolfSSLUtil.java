@@ -23,16 +23,24 @@ package com.wolfssl.provider.jsse;
 import java.util.List;
 import java.util.Arrays;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.regex.Matcher;
+import java.io.ByteArrayInputStream;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.security.AlgorithmParameters;
 import java.security.Security;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
 import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.security.spec.MGF1ParameterSpec;
+import java.security.spec.PSSParameterSpec;
 import javax.net.ssl.SSLException;
 
 import com.wolfssl.WolfSSL;
@@ -46,6 +54,12 @@ import com.wolfssl.WolfSSLException;
  * @author wolfSSL
  */
 public class WolfSSLUtil {
+
+    /** RSASSA-PSS OID, RFC 4055 */
+    private static final String RSASSA_PSS_OID = "1.2.840.113549.1.1.10";
+
+    /** DER encoding of ASN.1 NULL */
+    private static final byte[] DER_NULL = new byte[] { 0x05, 0x00 };
 
     /**
      * Default constructor for WolfSSLUtil class.
@@ -701,6 +715,203 @@ public class WolfSSLUtil {
         }
 
         return ret;
+    }
+
+    /**
+     * Normalize an algorithm name for comparison. Ignore case, and drop the
+     * hyphen from SHA-1 and SHA-2 names, which have two spellings ("SHA-256",
+     * "SHA256"). Other hyphens belong to the name ("SHA3-256", "ML-DSA-65").
+     *
+     * @param name algorithm name
+     *
+     * @return normalized name
+     */
+    private static String normalizeAlgorithmName(String name) {
+        return name.toUpperCase(Locale.ROOT).replace("SHA-", "SHA");
+    }
+
+    /**
+     * Return the algorithms that jdk.certpath.disabledAlgorithms and
+     * jdk.tls.disabledAlgorithms disable for certificate signatures.
+     *
+     * Return every plain name (ex: "SHA1", "MD5withRSA"), including those of
+     * protocols and ciphers, which match no signature. Skip "include" entries
+     * and names with conditions (keySize, jdkCA, denyAfter, usage).
+     *
+     * @return normalized algorithm names, empty if none
+     */
+    protected static Set<String> getDisabledCertSigAlgorithms() {
+
+        String value = null;
+        Set<String> disabled = new HashSet<String>();
+        String[] properties = new String[] {
+            "jdk.certpath.disabledAlgorithms", "jdk.tls.disabledAlgorithms"
+        };
+
+        for (String property : properties) {
+            value = Security.getProperty(property);
+            if (value == null) {
+                continue;
+            }
+
+            /* Double quotes may enclose the value */
+            for (String entry : splitCommaList(value.replace("\"", ""))) {
+                /* White space separates a name from its conditions */
+                if (entry.matches("\\S+")) {
+                    disabled.add(normalizeAlgorithmName(entry));
+                }
+            }
+        }
+
+        return disabled;
+    }
+
+    /**
+     * Return the name of a certificate's signature algorithm.
+     *
+     * Java returns an OID for an algorithm it does not know (ex: Ed25519 on
+     * Java 8). Native wolfSSL may know its name.
+     *
+     * @param cert certificate to read
+     *
+     * @return algorithm name, OID if name is unknown, or null if unavailable
+     */
+    private static String getCertSigAlgName(X509Certificate cert) {
+
+        String nativeName = null;
+        String name = cert.getSigAlgName();
+        WolfSSLCertificate wolfCert = null;
+
+        if (name == null || !name.matches("[0-9.]+")) {
+            return name;
+        }
+
+        try {
+            wolfCert = new WolfSSLCertificate(cert.getEncoded());
+            nativeName = wolfCert.getSignatureType();
+        } catch (Exception e) {
+            WolfSSLDebug.log(WolfSSLUtil.class, WolfSSLDebug.INFO,
+                () -> "Unable to get native signature type: " + e);
+        } finally {
+            if (wolfCert != null) {
+                wolfCert.free();
+            }
+        }
+
+        return (nativeName != null) ? nativeName : name;
+    }
+
+    /**
+     * Return the disabled algorithm that a certificate's signature uses.
+     *
+     * Compare the OID, the full name (ex: "SHA1withRSA"), its parts ("SHA1",
+     * "RSA"), and the signer's key algorithm ("EC" for ECDSA, "EdDSA" for
+     * Ed25519, "ML-DSA" for ML-DSA-44). Read RSASSA-PSS digests from the
+     * signature parameters, since the name omits them.
+     *
+     * @param cert certificate to check
+     * @param disabled names from getDisabledCertSigAlgorithms()
+     *
+     * @return disabled algorithm name, or null if allowed. Returns a
+     *         description if the algorithm is unreadable, or if the RSASSA-PSS
+     *         digest is unreadable and may be disabled.
+     */
+    protected static String getDisabledCertSigAlgorithm(X509Certificate cert,
+        Set<String> disabled) {
+
+        String sigAlg = null;
+        String sigOid = null;
+        String digest = null;
+        byte[] encodedParams = null;
+        AlgorithmParameters params = null;
+        PSSParameterSpec pss = null;
+        List<String> names = new ArrayList<String>();
+
+        if (cert == null || disabled.isEmpty()) {
+            return null;
+        }
+
+        /* WolfSSLX509 omits signature parameters, so have Java parse the
+         * certificate. If Java cannot, use the name from WolfSSLX509. */
+        if (cert instanceof WolfSSLX509) {
+            try {
+                cert = (X509Certificate)CertificateFactory.getInstance("X.509")
+                    .generateCertificate(new ByteArrayInputStream(
+                        cert.getEncoded()));
+            } catch (Exception e) {
+                WolfSSLDebug.log(WolfSSLUtil.class, WolfSSLDebug.INFO,
+                    () -> "Java cannot parse WolfSSLX509: " + e);
+            }
+        }
+
+        sigAlg = getCertSigAlgName(cert);
+        if (sigAlg == null) {
+            return "unknown";
+        }
+
+        /* Some providers and native wolfSSL name SHA-1 "SHA" */
+        sigAlg = sigAlg.replaceFirst("(?i)^SHA(?=with)", "SHA1");
+
+        sigOid = cert.getSigAlgOID();
+        if (sigOid != null) {
+            names.add(sigOid);
+        }
+
+        /* Format is <digest>with<encryption>[and<mgf>] */
+        names.add(sigAlg);
+        names.addAll(Arrays.asList(sigAlg.split("(?i)with|and")));
+
+        if (RSASSA_PSS_OID.equals(sigOid)) {
+            names.add("RSASSA-PSS");
+            names.add("RSA");
+            names.add("MGF1");
+            try {
+                encodedParams = cert.getSigAlgParams();
+                if (encodedParams == null ||
+                    Arrays.equals(encodedParams, DER_NULL)) {
+                    /* RFC 4055 default for signature and MGF1 */
+                    digest = "SHA1";
+                } else {
+                    params = AlgorithmParameters.getInstance(RSASSA_PSS_OID);
+                    params.init(encodedParams);
+                    pss = params.getParameterSpec(PSSParameterSpec.class);
+                    digest = pss.getDigestAlgorithm();
+                    if (pss.getMGFParameters() instanceof MGF1ParameterSpec) {
+                        names.add(((MGF1ParameterSpec)pss.getMGFParameters())
+                            .getDigestAlgorithm());
+                    }
+                }
+                names.add(digest);
+                names.add(digest + "withRSAandMGF1");
+            } catch (Exception e) {
+                /* Early Java 8 lacks RSASSA-PSS parameters */
+                WolfSSLDebug.log(WolfSSLUtil.class, WolfSSLDebug.ERROR,
+                    () -> "Unable to read RSASSA-PSS parameters: " + e);
+                /* Reject if any digest the signature may use is disabled */
+                for (String name : disabled) {
+                    if (name.matches("SHA[0-9/-]+(WITHRSAANDMGF1)?")) {
+                        return "RSASSA-PSS with unknown digest";
+                    }
+                }
+            }
+        }
+        else if (sigAlg.matches("(?i).*ECDSA")) {
+            names.add("EC");
+        }
+        else if (sigAlg.matches("(?i)ED(25519|448)")) {
+            names.add("EdDSA");
+        }
+        else if (sigAlg.matches("(?i)ML-DSA.*")) {
+            names.add("ML-DSA");
+        }
+
+        for (String name : names) {
+            if (disabled.contains(normalizeAlgorithmName(name))) {
+                return name;
+            }
+        }
+
+        return null;
     }
 
     /**

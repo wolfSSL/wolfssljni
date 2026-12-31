@@ -1156,7 +1156,10 @@ public class WolfSSLEngineHelper {
              * verification when SSLParameters Endpoint Identification
              * Algorithm has been set. To get this callback to be called,
              * native wolfSSL should be compiled with the following define:
-             * WOLFSSL_ALWAYS_VERIFY_CB */
+             * WOLFSSL_ALWAYS_VERIFY_CB
+             *
+             * WOLFSSL_VERIFY_CB_ALL_CERTS also calls it for each CA cert in
+             * the peer chain, before native wolfSSL caches that cert. */
             this.verifyMask = mask;
 
         } else {

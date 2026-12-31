@@ -532,6 +532,8 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
         WolfSSLCertificate[] certs = null;
         String authType = null;
         X509Certificate[] x509certs = new X509Certificate[0];
+        boolean unreadable = false;
+        boolean recheck = false;
 
         /* Clear any prior callback failure so callers don't see stale causes
          * if this callback instance is reused across handshakes. */
@@ -545,7 +547,8 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
              * the Endpoint Identification Algorithm in SSLParameters.
              * Note that certificate verification has already been done and
              * passed if preverify_ok == 1, so we skip doing it again here
-             * later on for this case */
+             * later on for this case, unless the native result may depend on
+             * a disabled signature algorithm */
             WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
                 () -> "Native wolfSSL peer verification passed (clientMode: " +
                 this.clientMode + ")");
@@ -569,6 +572,7 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
                 () -> "Failed to get certs from x509StorePtr, certs = null: " +
                 e.getMessage());
             certs = null;
+            unreadable = true;
         }
 
         if (certs != null && certs.length > 0) {
@@ -589,6 +593,7 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
                     () -> "Failed to get X509Certificate[] array, set to " +
                     "empty array: " + ce.getMessage());
                 x509certs = new X509Certificate[0];
+                unreadable = true;
             }
 
             /* get authType from the peer's leaf cert */
@@ -608,10 +613,26 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
          * and we only want to do hostname verification if needed additionally.
          * We do that here and return before going on to additional
          * checkServerTrusted/checkClientTrusted() so that we do not
-         * duplicate verification. */
-        if ((preverify_ok == 1) && (x509certs.length > 0) &&
-            (tm instanceof WolfSSLTrustX509)) {
-            return verifyHostnameOnly(x509certs[0]);
+         * duplicate verification.
+         *
+         * Native wolfSSL does not read Java Security properties, so it accepts
+         * signature algorithms that they disable. If its result may depend on
+         * one, let the TrustManager below decide. */
+        if (tm instanceof WolfSSLTrustX509) {
+            recheck = ((WolfSSLTrustX509)tm).mayUseDisabledSigAlg(x509certs);
+
+            if ((preverify_ok == 1) && (x509certs.length > 0) && !recheck) {
+                return verifyHostnameOnly(x509certs[0]);
+            }
+            if (recheck) {
+                WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
+                    () -> "Peer chain may use disabled signature algorithm, " +
+                    "verifying with X509TrustManager");
+            }
+            if (authType == null) {
+                /* WolfSSLTrustX509 rejects null but ignores other values */
+                authType = "UNKNOWN";
+            }
         }
 
         /* If server-side application has explicitly disabled client
@@ -626,7 +647,7 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
                 "skipping verification");
             return 1;
         }
-        else if ((x509certs.length == 0) &&
+        else if ((x509certs.length == 0) && !unreadable &&
             (!this.clientMode) && (this.params != null) &&
             this.params.getWantClientAuth() &&
             (!this.params.getNeedClientAuth())) {
@@ -635,7 +656,8 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
              * Don't call TrustManager with empty certificate chain,
              * just consider verification successful. Don't require
              * preverify_ok == 1 here since native wolfSSL may report
-             * failure when no CAs are loaded (foreign TrustManager). */
+             * failure when no CAs are loaded (foreign TrustManager). Let the
+             * TrustManager reject unreadable certificates. */
             WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
                 () -> "No client cert sent and client auth marked optional, " +
                 "not calling TrustManager for hostname verification");
@@ -681,6 +703,11 @@ public class WolfSSLInternalVerifyCb implements WolfSSLVerifyCallback {
 
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             () -> "TrustManager verification successful");
+
+        /* Recheck later chains, since native wolfSSL may cache a disabled CA */
+        if (recheck) {
+            ((WolfSSLTrustX509)tm).setDisabledCaCached();
+        }
 
         /* Continue handshake, verification succeeded */
         return 1;

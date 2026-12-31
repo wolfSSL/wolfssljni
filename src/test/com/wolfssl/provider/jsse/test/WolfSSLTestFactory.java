@@ -1105,21 +1105,69 @@ class WolfSSLTestFactory {
         WolfSSLException, NoSuchAlgorithmException, IOException,
         WolfSSLJNIException {
 
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance(keyAlg);
+        kpg.initialize(keySize);
+
+        return generateCert(commonName, isCA, issuer, keyUsage,
+            kpg.generateKeyPair(), "SHA256");
+    }
+
+    /**
+     * Generate a certificate for an existing key pair and sign it with the
+     * given digest. Tests use it to create several certificates for one CA.
+     *
+     * @param commonName subject common name
+     * @param isCA true to set CA:TRUE, false to set CA:FALSE
+     * @param issuer entry whose key signs the new cert, or null to self sign
+     * @param keyUsage keyUsage extension value (ex: "keyCertSign,cRLSign"),
+     *        or null to leave the extension out
+     * @param keyPair certificate key pair
+     * @param digestAlg signature digest (ex: "SHA256", "SHA384")
+     *
+     * @return private key and new certificate
+     */
+    protected KeyStore.PrivateKeyEntry generateCert(String commonName,
+        boolean isCA, KeyStore.PrivateKeyEntry issuer, String keyUsage,
+        KeyPair keyPair, String digestAlg) throws CertificateException,
+        WolfSSLException, IOException, WolfSSLJNIException {
+
+        return generateCert(commonName, isCA, issuer, keyUsage, keyPair,
+            digestAlg, Instant.now().plus(Duration.ofDays(365)));
+    }
+
+    /**
+     * Generate a certificate for an existing key pair that expires at the
+     * given time. It is valid from one day ago.
+     *
+     * @param commonName subject common name
+     * @param isCA true to set CA:TRUE, false to set CA:FALSE
+     * @param issuer entry whose key signs the new cert, or null to self sign
+     * @param keyUsage keyUsage extension value (ex: "keyCertSign,cRLSign"),
+     *        or null to leave the extension out
+     * @param keyPair certificate key pair
+     * @param digestAlg signature digest (ex: "SHA256", "SHA384")
+     * @param notAfter expiration time
+     *
+     * @return private key and new certificate
+     */
+    protected KeyStore.PrivateKeyEntry generateCert(String commonName,
+        boolean isCA, KeyStore.PrivateKeyEntry issuer, String keyUsage,
+        KeyPair keyPair, String digestAlg, Instant notAfter)
+        throws CertificateException, WolfSSLException, IOException,
+        WolfSSLJNIException {
+
         WolfSSLCertificate x509 = null;
         WolfSSLCertificate issuerCert = null;
         WolfSSLX509Name subjectName = null;
         WolfSSLX509Name issuerName = null;
         X509Certificate cert = null;
 
-        KeyPairGenerator kpg = KeyPairGenerator.getInstance(keyAlg);
-        kpg.initialize(keySize);
-        KeyPair keyPair = kpg.generateKeyPair();
-
         try {
             x509 = new WolfSSLCertificate();
-            Instant now = Instant.now();
-            x509.setNotBefore(Date.from(now));
-            x509.setNotAfter(Date.from(now.plus(Duration.ofDays(365))));
+            /* Backdate, since the native clock may lag Java's by a few ms */
+            x509.setNotBefore(Date.from(
+                Instant.now().minus(Duration.ofDays(1))));
+            x509.setNotAfter(Date.from(notAfter));
             x509.setSerialNumber(
                 BigInteger.valueOf(System.nanoTime() & Long.MAX_VALUE));
 
@@ -1139,7 +1187,7 @@ class WolfSSLTestFactory {
                 x509.addExtension(WolfSSL.NID_key_usage, keyUsage, true);
             }
             x509.signCert((issuer != null) ? issuer.getPrivateKey() :
-                keyPair.getPrivate(), "SHA256");
+                keyPair.getPrivate(), digestAlg);
 
             cert = x509.getX509Certificate();
         } finally {
