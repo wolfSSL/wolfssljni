@@ -138,10 +138,11 @@ public class WolfSSLImplementSSLSession extends ExtendedSSLSession {
 
     /**
      * Store SNI server names for this session for later resumption
-     * @param serverNames list of SNI server names to store
+     * @param serverNames list of SNI server names to store, empty to clear,
+     *        ignored if null
      */
     public synchronized void setSNIServerNames(List<SNIServerName> serverNames) {
-        if (serverNames != null && !serverNames.isEmpty()) {
+        if (serverNames != null) {
             this.sniServerNames = new ArrayList<>(serverNames);
             WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
                     () -> "Stored SNI server names for session resumption");
@@ -1164,6 +1165,17 @@ public class WolfSSLImplementSSLSession extends ExtendedSSLSession {
         }
         this.localCertAlias = alias;
         this.localCertAliasCaptured = true;
+    }
+
+    /**
+     * Replace cert alias, including one already captured. Only for sessions
+     * created before handshake start, never resumed ones.
+     *
+     * @param alias KeyStore alias chosen for this session's local identity
+     */
+    protected void replaceLocalCertAlias(String alias) {
+        this.localCertAlias = alias;
+        setLocalCertAlias(alias);
     }
 
     /**
